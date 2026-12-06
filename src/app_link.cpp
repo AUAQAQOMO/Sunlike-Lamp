@@ -32,7 +32,6 @@ namespace {
 bool     s_enabled      = false;   // 网络栈是否已启动（含配网）
 bool     s_cloud        = false;   // 是否具备云端凭证
 bool     s_ota_started  = false;
-bool     s_boot_checked = false;
 bool     s_subscribed   = false;
 uint32_t s_last_report  = 0;
 uint32_t s_last_wifi_ms = 0;
@@ -92,19 +91,25 @@ void applyCommand(const String & cmd) {
     }
 
     if (cmd.startsWith("on")) {
-        g_light.setPower(true);
-
         // on#亮度#RGB：用不到的功能可以省略，所以字段数不固定
         const int p1 = cmd.indexOf('#');
         const int p2 = (p1 >= 0) ? cmd.indexOf('#', p1 + 1) : -1;
 
         if (p1 >= 0) {
-            const int32_t bri = (p2 >= 0) ? cmd.substring(p1 + 1, p2).toInt()
-                                          : cmd.substring(p1 + 1).toInt();
+            const String briStr = (p2 >= 0) ? cmd.substring(p1 + 1, p2)
+                                            : cmd.substring(p1 + 1);
+            if (briStr == "0") {
+                g_light.setBrightness(0.0f); // 显式下发 0% -> 自动关断
+                return;
+            }
+            const int32_t bri = briStr.toInt();
             if (bri >= 1 && bri <= 100) {
                 g_light.setBrightness((float)bri / 100.0f);
             }
         }
+
+        // 先应用下发的亮度再开灯：避免原亮度为 0 时被先抬到默认唤醒亮度
+        g_light.setPower(true);
 
         // 第三段：巴法云文档写的是“rgb 值或色温”。
         //   十进制 RGB 一般 ≥ 65536（如红色 16711680），色温是 2000~7000 的整数，
@@ -235,7 +240,7 @@ void app_link_begin() {
     }
 
     if (!s_cloud) {
-        Serial.println(F("[CLOUD] 无云端凭证 -> 等待配网（30s 后自动开热点）"));
+        Serial.println(F("[CLOUD] 无云端凭证 -> 本地运行（长按旋钮 5s 进入 AP 配网）"));
         return;
     }
     if (!topicIsLamp()) {
@@ -251,19 +256,6 @@ void app_link_begin() {
 // ---------------------------------------------------------------------------
 void app_link_run() {
     if (s_enabled) {
-        // 上电 30s 仍连不上 WiFi -> 自动进 AP 配网（否则设备就彻底失联了）
-        if (!s_boot_checked && millis() >= AP_PORTAL_BOOT_WAIT_MS) {
-            s_boot_checked = true;
-            if (WiFi.status() != WL_CONNECTED) {
-                Serial.println(F("[NET] 超时未联网，进入配网模式"));
-                provision_runPortal();
-                // 配网期间切换到过 WIFI_AP，mDNS 已失效；重置标志让主循环重新注册 OTA
-                s_ota_started = false;
-                startWiFi();                // 配网超时返回：回到正常流程继续重试
-                espnow_link_resume();       // AP 模式下 ESP-NOW 已失效，重建
-            }
-        }
-
         if (WiFi.status() == WL_CONNECTED) {
             if (s_cloud) {
                 if (!s_mqtt.connected()) {
@@ -380,6 +372,23 @@ bool app_link_report(bool force) {
         return false;
     }
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// 手动进入 AP 配网模式（长按 5s 触发；配网模式下再长按 5s 或超时退出）
+// ---------------------------------------------------------------------------
+void app_link_enter_provision() {
+    if (s_mqtt.connected()) {
+        s_mqtt.disconnect();
+    }
+    s_subscribed = false;
+
+    provision_runPortal();
+
+    // 退出配网后恢复 STA WiFi、OTA 注册与 ESP-NOW
+    s_ota_started = false;
+    startWiFi();
+    espnow_link_resume();
 }
 
 // ---------------------------------------------------------------------------

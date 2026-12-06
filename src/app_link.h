@@ -19,7 +19,10 @@ void app_link_run();
 // 回传状态到巴法云。force=true 忽略节流。返回 true 表示本次确实发送了
 bool app_link_report(bool force = false);
 
-// 恢复出厂并重启（长按 5s 触发）
+// 手动进入 AP 配网模式（长按 5s 触发；配网成功会重启，超时或再长按 5s 退出返回）
+void app_link_enter_provision();
+
+// 恢复出厂并重启（保留备用）
 void app_link_reset();
 
 // 云端是否在线（已配网 + WiFi 已连 + MQTT 已连）

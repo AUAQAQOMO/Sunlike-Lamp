@@ -9,6 +9,7 @@
 #include "light_engine.h"
 
 extern LightEngine g_light;
+extern bool lamp_poll_portal_controls(bool &exit_requested);
 
 namespace {
 
@@ -98,7 +99,10 @@ void provision_clear() {
 }
 
 void provision_runPortal() {
-    // 进配网前把灯固定到当前目标亮度：配网是阻塞的，主循环不再插值
+    // 进配网前若灯处于熄灭状态则先点亮，确保用户能看到配网慢闪提示
+    if (!g_light.power()) {
+        g_light.setPower(true, false);
+    }
     g_light.reapplyNow();
 
     ProvisionData saved;                     // 开热点前先读出已有值做兜底
@@ -115,19 +119,35 @@ void provision_runPortal() {
     Serial.println(F("=============== AP 配网模式 ==============="));
     Serial.printf("[AP] 热点：%s（无密码）\n", ssid.c_str());
     Serial.println(F("[AP] 手机连上后，用巴法 App 或“一键配网”小程序，协议切到 AP 配网"));
-    Serial.printf("[AP] 最多等待 %lu 秒\n", (unsigned long)(AP_PORTAL_TIMEOUT_MS / 1000));
+    Serial.printf("[AP] 最多等待 %lu 秒（再长按旋钮 5s 可提前退出）\n",
+                  (unsigned long)(AP_PORTAL_TIMEOUT_MS / 1000));
     Serial.println(F("==========================================="));
 
     const uint32_t start = millis();
     ProvisionData pending;
-    bool     gotWifi  = false;
-    uint32_t wifiTime = 0;
+    bool     gotWifi     = false;
+    uint32_t wifiTime    = 0;
+    bool     user_exited = false;
 
     // 配网期间慢闪用的状态
-    uint32_t blink_ms = 0;
+    uint32_t blink_ms = millis();
     bool     blink_on = true;
 
     while (millis() - start < AP_PORTAL_TIMEOUT_MS) {
+        // 配网期间仍响应本地旋钮调亮度/色温/开关，操作时立刻刷新显示，停止 500ms 后自动恢复慢闪；
+        // 再长按 5s 则主动退出配网模式。
+        bool exit_req = false;
+        if (lamp_poll_portal_controls(exit_req)) {
+            blink_on = true;
+            blink_ms = millis();
+            g_light.reapplyNow();
+        }
+        if (exit_req) {
+            user_exited = true;
+            Serial.println(F("[AP] 长按 5s -> 主动退出配网模式"));
+            break;
+        }
+
         // 配网期间让灯慢闪（1s 周期），否则用户完全看不出设备处在配网状态
         if (millis() - blink_ms >= 500) {
             blink_ms = millis();
@@ -153,7 +173,7 @@ void provision_runPortal() {
 
         const int len = s_udp.parsePacket();
         if (len <= 0) {
-            delay(10);
+            delay(1);                       // 1kHz 轮询，保证 EC11 正交编码器不丢边沿
             continue;
         }
 
@@ -204,8 +224,8 @@ void provision_runPortal() {
         }
     }
 
-    // 超时：如果期间收到过 WiFi 信息，也照样保存（App 有时不发第三步）
-    if (gotWifi && pending.ssid.length()) {
+    // 超时（非用户长按主动退出）：如果期间收到过 WiFi 信息，也照样保存（App 有时不发第三步）
+    if (!user_exited && gotWifi && pending.ssid.length()) {
         if (saveAll(pending)) {
             Serial.println(F("[AP] 超时但已收到 WiFi 信息，保存并重启"));
             Serial.flush();
@@ -215,8 +235,10 @@ void provision_runPortal() {
         Serial.println(F("[AP] 保存失败（NVS 写入异常）"));
     }
 
-    Serial.println(F("[AP] 配网超时，回到正常模式"));
+    Serial.println(user_exited ? F("[AP] 已退出配网，回到正常模式")
+                               : F("[AP] 配网超时，回到正常模式"));
     s_udp.stop();
     WiFi.softAPdisconnect(true);
     WiFi.mode(WIFI_STA);
+    g_light.reapplyNow();                    // 立即恢复常亮/当前状态，停止闪烁
 }

@@ -11,8 +11,8 @@ const ledc_channel_t kChannel[2] = { LEDC_CHANNEL_0, LEDC_CHANNEL_1 };
 }  // namespace
 
 bool PwmHal::begin(uint8_t gpio_warm, uint8_t gpio_cool, uint32_t freq_hz, uint8_t res_bits) {
-    gpio_[0] = gpio_warm;
-    gpio_[1] = gpio_cool;
+    gpio_[0]    = gpio_warm;
+    gpio_[1]    = gpio_cool;
     duty_limit_ = (1u << res_bits) - 1u;
 
     // 复位期间 GPIO 为浮空，LGS63042 的 EN 靠内部 800k 下拉保持关断；
@@ -27,7 +27,7 @@ bool PwmHal::begin(uint8_t gpio_warm, uint8_t gpio_cool, uint32_t freq_hz, uint8
     tcfg.duty_resolution = static_cast<ledc_timer_bit_t>(res_bits);
     tcfg.timer_num       = kTimer;
     tcfg.freq_hz         = freq_hz;
-    tcfg.clk_cfg         = LEDC_USE_XTAL_CLK;           // 关键：锁死 40MHz 晶振
+    tcfg.clk_cfg         = LEDC_USE_APB_CLK;            // 80MHz APB 时钟：支持 19.5kHz / 12bit (4096 级)
     if (ledc_timer_config(&tcfg) != ESP_OK) {
         return false;                                    // 频率/分辨率组合非法
     }

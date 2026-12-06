@@ -275,13 +275,19 @@ void espnow_link_poll() {
 
         switch (p.cmd) {
             case ESPNOW_CMD_NUDGE_BRIGHT:
-                if (!g_light.power()) g_light.setPower(true);   // 灭灯时转旋钮先点亮
-                g_light.nudgeBrightness(p.delta);
+                if (g_light.power()) {
+                    g_light.nudgeBrightness(p.delta);
+                } else if (p.delta > 0 && g_light.brightness() <= 0.0005f) {
+                    // 特例：亮度旋至 0 熄灭时，增大亮度可直接点亮
+                    g_light.nudgeBrightness(p.delta);
+                    g_light.setPower(true);
+                }
                 break;
 
             case ESPNOW_CMD_NUDGE_CCT:
-                if (!g_light.power()) g_light.setPower(true);
-                g_light.nudgeCct(p.delta);
+                if (g_light.power()) {
+                    g_light.nudgeCct(p.delta);
+                }
                 break;
 
             case ESPNOW_CMD_TOGGLE:

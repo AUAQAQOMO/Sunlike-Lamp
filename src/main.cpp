@@ -1,4 +1,4 @@
-﻿// ============================================================================
+// ============================================================================
 // Sunlike 双色温台灯 —— 主程序
 //
 // 职责：初始化外设、跑主循环、把本地交互（旋钮/按键）与云端指令统一到
@@ -22,17 +22,37 @@ static StateStore g_store;
 static bool     s_persist_pending = false;   // 待写入 NVS
 static uint32_t s_last_change_ms  = 0;
 static bool     s_report_pending  = false;   // 待回传云端（被节流时为 true）
+static bool     s_cct_mode        = false;   // false=旋钮调亮度（默认），true=旋钮调色温（双击切换）
+
+static void debugLogTick() {
+#if DEBUG_LIGHT_LOG
+    static uint32_t s_last_dbg_ms = 0;
+    const uint32_t now = millis();
+    if ((now - s_last_dbg_ms) >= DEBUG_LIGHT_LOG_MS) {
+        s_last_dbg_ms = now;
+        const float b = g_light.brightness();
+        const float t = g_light.cct();
+        Serial.printf("[DBG] %s [%s] | 亮度 %d/1000 | 色温 %dK (%d/1000) | PWM W=%u C=%u\n",
+                      g_light.power() ? "ON " : "OFF",
+                      s_cct_mode ? "CCT" : "BRI",
+                      (int)(b * 1000.0f + 0.5f),
+                      (int)(CCT_WARM_K + t * (CCT_COOL_K - CCT_WARM_K) + 0.5f),
+                      (int)(t * 1000.0f + 0.5f),
+                      (unsigned)g_light.dutyWarm(),
+                      (unsigned)g_light.dutyCool());
+    }
+#endif
+}
 
 // ---------------------------------------------------------------------------
-// 恢复出厂前的 3 次闪烁提示
-//   在调用 app_link_reset() 之前执行；此时主循环即将中断，因此全部使用
-//   直接写硬件的接口（forceOff / reapplyNow），不依赖 update() 插值。
+// 恢复出厂设置：快闪 3 下确认 -> 清空灯光记忆、无线旋钮配对、WiFi/云端配网 -> 重启
 // ---------------------------------------------------------------------------
-static void indicateReset() {
+static void performFactoryReset() {
+    Serial.println(F("[KEY] 持续长按满 10s -> 恢复出厂设置并重启"));
     if (!g_light.power()) {
-        g_light.setPower(true, false);      // 关灯状态下先点亮，否则闪了也看不见
+        g_light.setPower(true, false);
     }
-    g_light.reapplyNow();                   // 立刻亮到当前亮度
+    g_light.reapplyNow();
     delay(150);
 
     for (int i = 0; i < 3; ++i) {
@@ -41,7 +61,77 @@ static void indicateReset() {
         g_light.reapplyNow();
         delay(150);
     }
-    g_light.forceOff();                     // 提示完毕后关断，等待系统重启恢复默认
+    g_light.forceOff();
+
+    g_store.clear();
+    espnow_link_clear();
+    app_link_reset();                       // 清配网信息后重启（不返回）
+}
+
+// 供 net_provision.cpp 在 AP 配网阻塞循环内调用：
+//   保持本地旋钮调亮度/色温/开关、双击切模式、掉电记忆防抖与串口调试日志正常工作；
+//   * 若进入配网后未松手继续按满 10s -> 直接恢复出厂设置并重启；
+//   * 若松手后再次长按 5s -> 退出配网模式（并屏蔽本次按压后续 10s 复位，防误清零）。
+//   返回 true 表示本帧有用户调光/调色温/开关操作。
+bool lamp_poll_portal_controls(bool &exit_requested) {
+    exit_requested = false;
+    g_rotary.poll();
+
+    // 两段式长按第二段（持续按满 10s）：立即恢复出厂并重启
+    if (g_rotary.takeFactoryReset()) {
+        performFactoryReset();
+    }
+
+    bool acted = false;
+    if (g_rotary.takeDoubleClick() && g_light.power()) {
+        s_cct_mode = !s_cct_mode;
+        Serial.printf("[KEY] 双击切换调节模式 -> %s\n", s_cct_mode ? "色温" : "亮度");
+    }
+
+    // 始终取走累计步数（避免关灯期间误拧残留到开灯后生效）；
+    // 关灯状态下屏蔽调节，但亮度为 0 熄灭时允许顺时针增大亮度直接点亮
+    const int steps = g_rotary.takeSteps();
+    if (steps != 0) {
+        if (g_light.power()) {
+            if (s_cct_mode) {
+                g_light.nudgeCct(steps);
+            } else {
+                g_light.nudgeBrightness(steps);
+            }
+            acted = true;
+        } else if (!s_cct_mode && steps > 0 && g_light.brightness() <= 0.0005f) {
+            g_light.nudgeBrightness(steps);
+            g_light.setPower(true, false);
+            acted = true;
+        }
+    }
+
+    if (g_rotary.takeClick()) {
+        g_light.setPower(!g_light.power(), false);
+        acted = true;
+    }
+
+    // 配网期间再长按 5s -> 主动退出配网模式，并屏蔽本次按压后续 10s 复位防止按过头误清零
+    if (g_rotary.takeLongPress()) {
+        g_rotary.suppressResetUntilRelease();
+        exit_requested = true;
+    }
+
+    if (g_light.takeDirty()) {
+        s_persist_pending = true;
+        s_last_change_ms  = millis();
+    }
+    if (s_persist_pending) {
+        const uint32_t delay_ms = (!g_light.power()) ? 500 : PERSIST_DELAY_MS;
+        if ((millis() - s_last_change_ms) >= delay_ms) {
+            LampState cur = { g_light.brightness(), g_light.cct(), g_light.power() };
+            g_store.save(cur);
+            s_persist_pending = false;
+        }
+    }
+
+    debugLogTick();
+    return acted;
 }
 
 void setup() {
@@ -52,7 +142,7 @@ void setup() {
     Serial.println(F("=============================================="));
     Serial.printf(" Sunlike 台灯固件  ESP32-C3  v%s\n", FW_VERSION);
     Serial.printf(" 构建 %s %s\n", __DATE__, __TIME__);
-    Serial.println(F(" PWM: XTAL 40MHz / 20kHz / 10bit (1024 级)"));
+    Serial.println(F(" PWM: APB 80MHz / 19.5kHz / 12bit (4096 级)"));
     Serial.println(F("=============================================="));
 
     // 1) LEDC 初始化（内部会先把两个 EN 拉低，确保上电不闪）
@@ -95,19 +185,28 @@ void loop() {
     g_rotary.poll();
 
     // ------------------------------------------------------------------
-    // 旋转：默认调亮度；按住旋转调色温
+    // 双击：切换 亮度 / 色温 调节模式（仅开灯状态生效）
+    // ------------------------------------------------------------------
+    if (g_rotary.takeDoubleClick() && g_light.power()) {
+        s_cct_mode = !s_cct_mode;
+        Serial.printf("[KEY] 双击切换调节模式 -> %s\n", s_cct_mode ? "色温" : "亮度");
+    }
+
+    // ------------------------------------------------------------------
+    // 旋转：开灯状态按当前模式调亮度或色温；
+    //       关灯状态屏蔽调节，特例：亮度为 0 熄灭时，在亮度模式下增大亮度可直接点亮
     // ------------------------------------------------------------------
     const int steps = g_rotary.takeSteps();
     if (steps != 0) {
-        // 灯灭时任何旋转都先点亮，否则看不到变化，容易被当成旋钮失灵。
-        // 唤醒必须走 1.5s 柔和淡入（FADE_MS_ON），不要换成 setPowerAdaptive()。
-        if (!g_light.power()) {
-            g_light.setPower(true);
-        }
-        if (g_rotary.keyHeld()) {
-            g_light.nudgeCct(steps);
-        } else {
+        if (g_light.power()) {
+            if (s_cct_mode) {
+                g_light.nudgeCct(steps);
+            } else {
+                g_light.nudgeBrightness(steps);
+            }
+        } else if (!s_cct_mode && steps > 0 && g_light.brightness() <= 0.0005f) {
             g_light.nudgeBrightness(steps);
+            g_light.setPower(true);
         }
     }
 
@@ -120,14 +219,14 @@ void loop() {
     }
 
     // ------------------------------------------------------------------
-    // 长按 5s：闪 3 下确认 -> 清空记忆 -> 清除配网 -> 重启
+    // 两段式长按：满 5s 进 AP 配网；不松手继续按满 10s 恢复出厂并重启
     // ------------------------------------------------------------------
+    if (g_rotary.takeFactoryReset()) {
+        performFactoryReset();
+    }
     if (g_rotary.takeLongPress()) {
-        Serial.println(F("[KEY] 长按 5s -> 恢复出厂设置并重启"));
-        indicateReset();                    // 先闪 3 下给用户确认
-        g_store.clear();                    // 清空 NVS 中的亮度/色温/开关记忆
-        espnow_link_clear();                // 同时清除无线旋钮配对（否则新控制器配不上）
-        app_link_reset();                   // 清配网信息后重启（不返回）
+        Serial.println(F("[KEY] 长按 5s -> 进入 AP 配网模式（继续按满 10s 恢复出厂，松手后再长按 5s 退出）"));
+        app_link_enter_provision();
     }
 
     // ------------------------------------------------------------------
@@ -160,6 +259,8 @@ void loop() {
             s_report_pending = false;
         }
     }
+
+    debugLogTick();
 
     delay(1);
 }
