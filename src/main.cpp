@@ -23,6 +23,15 @@ static bool     s_persist_pending = false;   // 待写入 NVS
 static uint32_t s_last_change_ms  = 0;
 static bool     s_report_pending  = false;   // 待回传云端（被节流时为 true）
 static bool     s_cct_mode        = false;   // false=旋钮调亮度（默认），true=旋钮调色温（双击切换）
+static uint32_t s_cct_mode_act_ms = 0;       // 色温模式下最近一次操作时刻（超时自动回亮度模式）
+
+static void tickCctModeAutoReset() {
+    if (!s_cct_mode) return;
+    if (!g_light.power() || (uint32_t)(millis() - s_cct_mode_act_ms) >= CCT_MODE_TIMEOUT_MS) {
+        s_cct_mode = false;
+        Serial.println(F("[KEY] 色温模式闲置/关灯 -> 自动切回默认亮度模式"));
+    }
+}
 
 static void debugLogTick() {
 #if DEBUG_LIGHT_LOG
@@ -85,6 +94,8 @@ bool lamp_poll_portal_controls(bool &exit_requested) {
     bool acted = false;
     if (g_rotary.takeDoubleClick() && g_light.power()) {
         s_cct_mode = !s_cct_mode;
+        if (s_cct_mode) s_cct_mode_act_ms = millis();
+        app_link_notify_user_active();
         Serial.printf("[KEY] 双击切换调节模式 -> %s\n", s_cct_mode ? "色温" : "亮度");
     }
 
@@ -92,24 +103,29 @@ bool lamp_poll_portal_controls(bool &exit_requested) {
     // 关灯状态下屏蔽调节，但亮度为 0 熄灭时允许顺时针增大亮度直接点亮
     const int steps = g_rotary.takeSteps();
     if (steps != 0) {
+        app_link_notify_user_active();
         if (g_light.power()) {
             if (s_cct_mode) {
                 g_light.nudgeCct(steps);
+                s_cct_mode_act_ms = millis();
             } else {
                 g_light.nudgeBrightness(steps);
             }
             acted = true;
         } else if (!s_cct_mode && steps > 0 && g_light.brightness() <= 0.0005f) {
             g_light.nudgeBrightness(steps);
-            g_light.setPower(true, false);
+            g_light.setPower(true);
             acted = true;
         }
     }
 
     if (g_rotary.takeClick()) {
-        g_light.setPower(!g_light.power(), false);
+        app_link_notify_user_active();
+        g_light.setPower(!g_light.power());
         acted = true;
     }
+
+    tickCctModeAutoReset();
 
     // 配网期间再长按 5s -> 主动退出配网模式，并屏蔽本次按压后续 10s 复位防止按过头误清零
     if (g_rotary.takeLongPress()) {
@@ -189,6 +205,8 @@ void loop() {
     // ------------------------------------------------------------------
     if (g_rotary.takeDoubleClick() && g_light.power()) {
         s_cct_mode = !s_cct_mode;
+        if (s_cct_mode) s_cct_mode_act_ms = millis();
+        app_link_notify_user_active();
         Serial.printf("[KEY] 双击切换调节模式 -> %s\n", s_cct_mode ? "色温" : "亮度");
     }
 
@@ -198,9 +216,11 @@ void loop() {
     // ------------------------------------------------------------------
     const int steps = g_rotary.takeSteps();
     if (steps != 0) {
+        app_link_notify_user_active();
         if (g_light.power()) {
             if (s_cct_mode) {
                 g_light.nudgeCct(steps);
+                s_cct_mode_act_ms = millis();
             } else {
                 g_light.nudgeBrightness(steps);
             }
@@ -214,9 +234,13 @@ void loop() {
     // 单击：开 / 关
     // ------------------------------------------------------------------
     if (g_rotary.takeClick()) {
+        app_link_notify_user_active();
         g_light.setPower(!g_light.power());
         s_report_pending = true;
     }
+
+    // 色温模式 30s 无操作或关灯后自动切回默认亮度模式
+    tickCctModeAutoReset();
 
     // ------------------------------------------------------------------
     // 两段式长按：满 5s 进 AP 配网；不松手继续按满 10s 恢复出厂并重启

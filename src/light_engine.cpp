@@ -199,6 +199,10 @@ void LightEngine::update() {
         beginTween(w, c, ms);
         target_w_ = w;
         target_c_ = c;
+    } else if (next_fade_ms_ != 0) {
+        // 防御：同帧内相反开关操作抵消导致目标未变时，清掉残留的一次性时长，
+        // 避免下一次普通调光误用长达 1.5s~2s 的开关灯渐变时长
+        next_fade_ms_ = 0;
     }
 
     if (!tw_active_) return;

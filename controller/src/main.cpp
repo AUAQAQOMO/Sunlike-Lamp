@@ -23,8 +23,9 @@ static Rotary g_rotary;
 // 待发送的增量（多格会合并成一次发送，避免手快时刷爆 ESP-NOW）
 static int      s_accBright  = 0;
 static int      s_accCct     = 0;
-static uint32_t s_lastSendMs = 0;
-static bool     s_cctMode    = false;   // false=调亮度（默认），true=调色温（双击切换）
+static uint32_t s_lastSendMs   = 0;
+static bool     s_cctMode      = false;   // false=调亮度（默认），true=调色温（双击切换）
+static uint32_t s_cctModeActMs = 0;       // 色温模式下最近一次操作时刻（超时自动回亮度模式）
 
 static uint32_t s_lastActiveMs = 0;
 
@@ -52,12 +53,16 @@ static void flushPending() {
     s_lastSendMs = now;
 
     if (s_accBright != 0) {
-        espnow_send_command(ESPNOW_CMD_NUDGE_BRIGHT, clampDelta(s_accBright));
-        s_accBright = 0;
+        const int8_t d = clampDelta(s_accBright);
+        if (espnow_send_command(ESPNOW_CMD_NUDGE_BRIGHT, d)) {
+            s_accBright -= d;
+        }
     }
     if (s_accCct != 0) {
-        espnow_send_command(ESPNOW_CMD_NUDGE_CCT, clampDelta(s_accCct));
-        s_accCct = 0;
+        const int8_t d = clampDelta(s_accCct);
+        if (espnow_send_command(ESPNOW_CMD_NUDGE_CCT, d)) {
+            s_accCct -= d;
+        }
     }
 }
 
@@ -94,6 +99,9 @@ void loop() {
     if (g_rotary.takeDoubleClick()) {
         s_lastActiveMs = millis();
         s_cctMode = !s_cctMode;
+        if (s_cctMode) {
+            s_cctModeActMs = s_lastActiveMs;
+        }
         Serial.printf("[KEY] 双击切换调节模式 -> %s\n", s_cctMode ? "色温" : "亮度");
     }
 
@@ -103,6 +111,7 @@ void loop() {
         s_lastActiveMs = millis();
         if (s_cctMode) {
             s_accCct += steps;
+            s_cctModeActMs = s_lastActiveMs;
         } else {
             s_accBright += steps;
         }
@@ -126,17 +135,24 @@ void loop() {
 
     flushPending();
 
+    // ---- 色温模式闲置自动回默认亮度模式（控制器无指示灯，避免隔一会儿拿起误调色温）----
+    const uint32_t now = millis();
+    if (s_cctMode && (uint32_t)(now - s_cctModeActMs) >= CCT_MODE_TIMEOUT_MS) {
+        s_cctMode = false;
+        Serial.println(F("[KEY] 色温模式闲置 30s -> 自动切回默认亮度模式"));
+    }
+
     // ---- 无操作休眠 ----
     static uint32_t lastCheckMs = 0;
-    const uint32_t now = millis();
     if (now - lastCheckMs >= SLEEP_CHECK_MS) {
         lastCheckMs = now;
         if (now - s_lastActiveMs >= SLEEP_IDLE_MS &&
-            s_accBright == 0 && s_accCct == 0 && !espnow_busy()) {
+            s_accBright == 0 && s_accCct == 0 && !espnow_busy() && !g_rotary.isBusy()) {
+            s_cctMode = false;          // 睡前也确保回到默认亮度模式
+            espnow_prepare_sleep();     // 睡前停 ESP-NOW 与 WiFi，真正压低轻睡电流
             power_sleep();              // 阻塞直到被旋钮/按键唤醒
 
-            // 唤醒瞬间立刻采一次 EC11，避免先重建射频耗时 20ms 吞掉首下操作；
-            // 随后轻量恢复信道/心跳，若首包发送失败则由状态机自动重建 ESP-NOW 并重发。
+            // 唤醒瞬间立刻采一次 EC11（不阻塞拉起 WiFi，首条有效指令入队时自动拉起射频并发送）
             g_rotary.poll();
             espnow_on_wakeup();
             s_lastActiveMs = millis();

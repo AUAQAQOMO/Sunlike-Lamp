@@ -24,6 +24,8 @@ public:
     bool takeClick();
     bool takeDoubleClick();
     bool takeLongPress();
+    // 按键正被按下或处于双击等待窗口内（休眠前检查，避免中途打断按键手势）
+    bool isBusy() const { return pressed_ || waiting_second_click_ || !raw_prev_; }
 
 private:
     // ---- 正交解码 ----

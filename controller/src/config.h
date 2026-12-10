@@ -18,6 +18,7 @@
 #define KEY_DEBOUNCE_MS      25
 #define CLICK_MAX_MS         600     // 单次按下短于此值 -> 短按
 #define DOUBLE_CLICK_MS      350     // 两次短按间隔小于此值 -> 双击（切换亮度/色温模式）
+#define CCT_MODE_TIMEOUT_MS  30000UL // 色温模式无操作超时（自动切回默认亮度模式）
 #define LONGPRESS_MS         5000    // 长按 5s -> 清除配对并重启
 #define ENC_TICKS_PER_DETENT 4       // EC11 一格 = 4 个正交边沿
 // A/B 引脚与台灯正好互换，若发现顺时针变成调暗/调暖，把这里改成 -1
@@ -36,7 +37,8 @@
 #define ESPNOW_TX_MAX_RETRIES      3     // 单条指令 MAC 层失败后的最大重传次数（保持相同 seq 去重）
 #define ESPNOW_TX_RETRY_DELAY_MS   18    // 重传退避间隔（ms）
 #define ESPNOW_TX_TIMEOUT_MS       80    // 发送回调兜底超时（ms）
-#define ESPNOW_TX_FAIL_RESCAN      2     // 连续几条指令彻底失败后立即触发重扫信道
+#define ESPNOW_TX_FAIL_RESCAN      1     // 单条指令耗尽 4 轮发送全失败后立即快速重扫信道
+#define ESPNOW_TOGGLE_REPLAY_MS    3000  // 开关指令触发重扫后，此时间内重连成功自动补发一次（同 seq 去重）
 #define ESPNOW_DELTA_LIMIT         100   // 单次发送的增量上限（防止越界）
 
 // ============================================================================

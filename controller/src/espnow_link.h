@@ -19,6 +19,7 @@ bool    espnow_paired();
 bool    espnow_busy();                                  // 仍有待发/重传中的指令（休眠前检查）
 bool    espnow_send_command(uint8_t cmd, int8_t delta);
 void    espnow_clear_pairing();                         // 清除 NVS 并回到扫描
-void    espnow_on_wakeup();                             // light sleep 唤醒后轻量恢复（不阻塞首下采样）
-void    espnow_resume();                                // 重建 ESP-NOW 链路（保留待发队列）
+void    espnow_prepare_sleep();                         // 轻睡前关闭 ESP-NOW 与 WiFi 射频（压低休眠电流）
+void    espnow_on_wakeup();                             // light sleep 唤醒后延迟按需拉起射频（不阻塞首下采样）
+void    espnow_resume();                                // 拉起 WiFi 并重建 ESP-NOW 链路（保留待发队列）
 uint8_t espnow_channel();

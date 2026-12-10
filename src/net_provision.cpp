@@ -129,18 +129,22 @@ void provision_runPortal() {
     uint32_t wifiTime    = 0;
     bool     user_exited = false;
 
-    // 配网期间慢闪用的状态
-    uint32_t blink_ms = millis();
-    bool     blink_on = true;
+    // 配网期间慢闪用的状态：用户操作后静默 2s（期间走正常渐变不闪），超时恢复慢闪
+    const uint32_t BLINK_PAUSE_MS = 2000UL;
+    uint32_t blink_ms     = millis();
+    bool     blink_on     = true;
+    bool     blink_paused = false;
+    uint32_t last_act_ms  = 0;
 
     while (millis() - start < AP_PORTAL_TIMEOUT_MS) {
-        // 配网期间仍响应本地旋钮调亮度/色温/开关，操作时立刻刷新显示，停止 500ms 后自动恢复慢闪；
-        // 再长按 5s 则主动退出配网模式。
+        // 配网期间仍响应本地旋钮调亮度/色温/开关，操作后 2s 内平滑渐变不闪烁，
+        // 停止操作满 2s 后自动恢复慢闪提示；再长按 5s 则主动退出配网模式。
+        const uint32_t now = millis();
         bool exit_req = false;
         if (lamp_poll_portal_controls(exit_req)) {
-            blink_on = true;
-            blink_ms = millis();
-            g_light.reapplyNow();
+            blink_paused = true;
+            blink_on     = true;
+            last_act_ms  = now;
         }
         if (exit_req) {
             user_exited = true;
@@ -148,9 +152,18 @@ void provision_runPortal() {
             break;
         }
 
-        // 配网期间让灯慢闪（1s 周期），否则用户完全看不出设备处在配网状态
-        if (millis() - blink_ms >= 500) {
-            blink_ms = millis();
+        if (blink_paused) {
+            g_light.update();               // 操作静默期内保持平滑渐变
+            if ((uint32_t)(now - last_act_ms) >= BLINK_PAUSE_MS) {
+                blink_paused = false;
+                blink_ms     = now;
+                blink_on     = false;
+                g_light.forceOff();         // 2s 静默期满，立刻进入慢闪灭半周期
+            }
+        } else if ((uint32_t)(now - blink_ms) >= 500) {
+            // 配网期间让灯慢闪（1s 周期），否则用户完全看不出设备处在配网状态；
+            // 注意慢闪期间不调用 update()，避免 forceOff() 后被渐变立刻重新拉亮。
+            blink_ms = now;
             blink_on = !blink_on;
             if (blink_on) {
                 g_light.reapplyNow();

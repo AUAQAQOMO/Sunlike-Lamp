@@ -68,6 +68,7 @@
 #define KEY_DEBOUNCE_MS     25      // 按键消抖
 #define CLICK_MAX_MS        600     // 单次按下时间小于此值 -> 短按
 #define DOUBLE_CLICK_MS     350     // 两次短按间隔小于此值 -> 双击（切换亮度/色温模式）
+#define CCT_MODE_TIMEOUT_MS 30000UL // 色温调节模式无操作超时（自动切回默认亮度模式）
 #define LONGPRESS_MS        5000    // 长按 5s -> 进入 / 退出 AP 配网模式
 #define FACTORY_RESET_MS    10000   // 持续长按满 10s -> 快闪 3 下恢复出厂设置并重启
 #define ENC_TICKS_PER_DETENT 4      // EC11 一个机械格 = 4 个正交边沿

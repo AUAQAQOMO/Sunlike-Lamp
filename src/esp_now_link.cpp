@@ -130,14 +130,14 @@ void sendMsg(const uint8_t *mac, uint8_t msgType, uint8_t cmd, int8_t delta) {
 // ---------------------------------------------------------------------------
 // 处理配对请求（运行在主循环，可以安全调用 ESP-NOW 与 NVS）
 // ---------------------------------------------------------------------------
-void handlePairRequest() {
-    if (macIsZero(s_pairMac)) {
+void handlePairRequest(const uint8_t reqMac[6]) {
+    if (macIsZero(reqMac)) {
         return;                         // 防御：异常的空 MAC 直接忽略
     }
 
     if (s_paired) {
-        if (memcmp(s_peer, s_pairMac, 6) != 0) {
-            // 已配对：忽略其他控制器（需长按 5s 清除配对才能重新配）
+        if (memcmp(s_peer, reqMac, 6) != 0) {
+            // 已配对：忽略其他控制器（需长按 10s 恢复出厂才能清除配对）
             static uint32_t lastWarn = 0;
             if (millis() - lastWarn > 5000) {
                 lastWarn = millis();
@@ -146,7 +146,7 @@ void handlePairRequest() {
             return;
         }
     } else {
-        memcpy(s_peer, s_pairMac, 6);
+        memcpy(s_peer, reqMac, 6);
         s_paired = true;
         savePairing();
         Serial.printf("[NOW] 配对成功：%s\n", macToStr(s_peer).c_str());
@@ -176,9 +176,15 @@ void onRecv(const uint8_t *mac, const uint8_t *data, int len) {
 
     // ---- 配对请求：只记录，主循环里处理 ----
     if (m->msg_type == ESPNOW_MSG_PAIR_REQ) {
-        memcpy(s_pairMac, m->mac, 6);
-        s_pairPending = true;
-        s_lastCmdSeqValid = false;          // 控制器重启/重连后重置去重窗口
+        // 仅在首次未配对时重置去重窗口；已配对控制器短时重扫重连时不清除窗口，
+        // 以便控制器在同信道偶发丢 ACK 触发快速重扫并补发同 seq 的 TOGGLE 时仍能安全去重。
+        if (!s_paired) {
+            s_lastCmdSeqValid = false;
+        }
+        if (!s_pairPending) {               // 等待主循环先拷贝消费，避免并发覆写撕裂 MAC
+            memcpy(s_pairMac, m->mac, 6);
+            s_pairPending = true;
+        }
         return;
     }
 
@@ -280,10 +286,12 @@ void espnow_link_resume() {
 }
 
 void espnow_link_poll() {
-    // 配对请求：回调只置位，这里才做加 peer / 回包 / 写 NVS
+    // 配对请求：先拷贝到局部变量再清标志，避免 WiFi 回调并发覆写 s_pairMac
     if (s_pairPending) {
+        uint8_t reqMac[6];
+        memcpy(reqMac, s_pairMac, 6);
         s_pairPending = false;
-        handlePairRequest();
+        handlePairRequest(reqMac);
     }
 
     // PING 应答

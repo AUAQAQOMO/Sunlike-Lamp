@@ -37,16 +37,25 @@ bool     s_wifi_connected_prev = false;   // 记录连接边沿，连上路由�
 bool     s_wifi_connecting     = false;   // 当前是否处于限时连网扫描窗口内
 uint8_t  s_wifi_fail_count     = 0;       // 连续连网失败次数（用于阶梯退避）
 uint8_t  s_last_wifi_ch        = 1;       // 断网后锁定供 ESP-NOW 使用的信道（默认 1，连过后记路由器信道）
+bool     s_need_channel_lock   = false;   // 停扫后若底层异步未就绪，稍后补锁信道
 bool     s_ota_started         = false;
 bool     s_subscribed          = false;
 uint32_t s_last_report         = 0;
 uint32_t s_wifi_attempt_ms     = 0;       // 本轮连网尝试开始时刻
 uint32_t s_wifi_next_try_ms    = 0;       // 静默期结束、允许下次重连的时刻
-uint32_t s_last_mqtt_ms        = 0;
+uint32_t s_last_ch_lock_ms     = 0;       // 上次尝试补锁信道的时刻
+uint8_t  s_mqtt_fail_count     = 0;       // 连续 MQTT 重连失败次数（阶梯退避，避免外网断连反复卡主循环）
+uint32_t s_mqtt_next_try_ms    = 0;       // 允许下次 MQTT 重连的时刻
 uint32_t s_last_sub_ms         = 0;
+bool     s_has_local_act       = false;   // 本地旋钮是否已有过操作
+uint32_t s_last_local_act_ms   = 0;       // 最近一次本地旋钮操作时刻
 
-// MQTT 重连间隔：与 2s 的连接超时配合，把断网时对主循环的占用压到约 20%
-const uint32_t MQTT_RETRY_MS            = 8000;
+// MQTT 阶梯重连间隔（2s 阻塞超时下，外网断连时从 8s 逐步退避到 60s，并避让用户操作）
+const uint32_t MQTT_RETRY_1_MS          = 8000;
+const uint32_t MQTT_RETRY_2_MS          = 15000;
+const uint32_t MQTT_RETRY_3_MS          = 30000;
+const uint32_t MQTT_RETRY_MAX_MS        = 60000;
+const uint32_t MQTT_DEFER_USER_MS       = 10000;   // 本地或无线旋钮 10s 内有操作时延后阻塞重连
 
 // 有凭证但无网时的限时连网 + 静默锁信道参数：
 // 关闭底层自动无限重连（否则 STA 会在 1~13 信道死循环扫频，无线旋钮 100% 失联），
@@ -173,17 +182,29 @@ void disableWifiPowerSaveIfNeeded() {
 #endif
 }
 
+// 尝试将射频锁定到 s_last_wifi_ch；若底层仍在收尾扫频返回失败，则标记待主循环重试
+void tryLockEspNowChannel(uint32_t now) {
+#if ENABLE_ESP_NOW
+    const esp_err_t r = esp_wifi_set_channel(s_last_wifi_ch, WIFI_SECOND_CHAN_NONE);
+    s_need_channel_lock = (r != ESP_OK || WiFi.channel() != (int)s_last_wifi_ch);
+    s_last_ch_lock_ms   = now;
+#else
+    (void)now;
+    s_need_channel_lock = false;
+#endif
+}
+
 // 停止 STA 扫频并把射频锁定在固定信道，确保离线时无线旋钮不受信道跳变影响
 void stopWiFiScanAndLockChannel() {
+    esp_wifi_scan_stop();                   // 先显式停止可能残留的主动扫频
     WiFi.disconnect(false);                 // 保留 STA 与 NVS 凭证，仅停止扫频/握手
     disableWifiPowerSaveIfNeeded();
-#if ENABLE_ESP_NOW
-    esp_wifi_set_channel(s_last_wifi_ch, WIFI_SECOND_CHAN_NONE);
-#endif
+    tryLockEspNowChannel(millis());
 }
 
 // 发起一次有界 WiFi 连接尝试（调用前已确认 s_has_wifi_cred == true）
 void beginWiFiAttempt(uint32_t now, bool logVerbose) {
+    s_need_channel_lock = false;
     disableWifiPowerSaveIfNeeded();
     if (s_prov.valid()) {
         WiFi.begin(s_prov.ssid.c_str(), s_prov.pswd.c_str());
@@ -248,20 +269,50 @@ void startWiFi() {
     }
 }
 
+uint32_t mqttBackoffForFailures(uint8_t fails) {
+    if (fails <= 1) return MQTT_RETRY_1_MS;
+    if (fails == 2) return MQTT_RETRY_2_MS;
+    if (fails == 3) return MQTT_RETRY_3_MS;
+    return MQTT_RETRY_MAX_MS;
+}
+
+bool isUserRecentlyActive(uint32_t window_ms) {
+    if (s_has_local_act && (uint32_t)(millis() - s_last_local_act_ms) < window_ms) {
+        return true;
+    }
+#if ENABLE_ESP_NOW
+    if (espnow_link_recently_active(window_ms)) {
+        return true;
+    }
+#endif
+    return false;
+}
+
 void mqttReconnect() {
-    if (millis() - s_last_mqtt_ms < MQTT_RETRY_MS) return;
-    s_last_mqtt_ms = millis();
+    const uint32_t now = millis();
+    if ((int32_t)(now - s_mqtt_next_try_ms) < 0) return;
+
+    // 正在操作本地或无线旋钮时延后阻塞的 TCP 握手，保证调光手感与渐变不卡顿
+    if (isUserRecentlyActive(MQTT_DEFER_USER_MS)) return;
 
     // ClientID 必须是私钥本身，否则会回落到账号密码鉴权而失败
     if (s_mqtt.connect(s_uid.c_str())) {
-        s_subscribed  = false;              // 交给下面的订阅重试逻辑去订阅
-        s_last_sub_ms = 0;
+        s_mqtt_fail_count  = 0;
+        s_mqtt_next_try_ms = millis();
+        s_subscribed       = false;         // 交给下面的订阅重试逻辑去订阅
+        s_last_sub_ms      = 0;
         Serial.printf("[CLOUD] 巴法云已连接，准备订阅 %s\n", s_topic.c_str());
         s_last_pw  = -1;                    // 重新上线后强制补报一次完整状态
         s_last_bri = -1;
         app_link_report(true);
     } else {
-        Serial.printf("[CLOUD] 巴法云连接失败 (state=%d)，5s 后重试\n", s_mqtt.state());
+        if (s_mqtt_fail_count < 10) {
+            s_mqtt_fail_count++;
+        }
+        const uint32_t wait_ms = mqttBackoffForFailures(s_mqtt_fail_count);
+        s_mqtt_next_try_ms = millis() + wait_ms;
+        Serial.printf("[CLOUD] 巴法云连接失败 (state=%d)，%lus 后重试\n",
+                      s_mqtt.state(), (unsigned long)(wait_ms / 1000));
     }
 }
 
@@ -308,7 +359,8 @@ void app_link_begin() {
     s_mqtt.setSocketTimeout(2);
 
     // 上电后第一次连接立即发起，不用白等一个完整重试窗口
-    s_last_mqtt_ms = millis() - MQTT_RETRY_MS;
+    s_mqtt_fail_count  = 0;
+    s_mqtt_next_try_ms = millis();
 
     // 没有云端凭证也要把 WiFi 和配网跑起来：凭证正是通过配网下发的
     s_cloud   = s_uid.length() >= 8;
@@ -344,10 +396,13 @@ void app_link_run() {
         const uint32_t now   = millis();
 
         if (st == WL_CONNECTED) {
+            s_need_channel_lock = false;
             if (!s_wifi_connected_prev) {
                 s_wifi_connected_prev = true;
                 s_wifi_connecting     = false;
                 s_wifi_fail_count     = 0;
+                s_mqtt_fail_count     = 0;
+                s_mqtt_next_try_ms    = now;
                 // 路由器握手完成后协议栈可能重新开启 Modem Sleep，这里立即再次关闭
                 disableWifiPowerSaveIfNeeded();
                 const int ch = WiFi.channel();
@@ -407,6 +462,12 @@ void app_link_run() {
                     beginWiFiAttempt(now, false);
                 }
             }
+        }
+
+        // 停扫后若 esp_wifi_set_channel() 因底层异步状态返回失败，每 50ms 补锁直到落定
+        if (st != WL_CONNECTED && !s_wifi_connecting && s_need_channel_lock &&
+            (uint32_t)(now - s_last_ch_lock_ms) >= 50) {
+            tryLockEspNowChannel(now);
         }
     }
 
@@ -508,6 +569,11 @@ bool app_link_report(bool force) {
     return true;
 }
 
+void app_link_notify_user_active() {
+    s_has_local_act     = true;
+    s_last_local_act_ms = millis();
+}
+
 // ---------------------------------------------------------------------------
 // 手动进入 AP 配网模式（长按 5s 触发；配网模式下再长按 5s 或超时退出）
 // ---------------------------------------------------------------------------
@@ -531,7 +597,7 @@ void app_link_enter_provision() {
 //   重启后连不上会自动进 AP 配网。灯光记忆由调用方（main.cpp）清空。
 // ---------------------------------------------------------------------------
 void app_link_reset() {
-    Serial.println(F("[CLOUD] 清除配网信息，重启后将进入配网模式"));
+    Serial.println(F("[CLOUD] 清除配网信息，设备即将重启（如需配网请长按旋钮 5s）"));
     if (s_mqtt.connected()) {
         s_mqtt.disconnect();
     }

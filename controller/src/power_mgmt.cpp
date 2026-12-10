@@ -32,5 +32,16 @@ bool power_woke_from_sleep() {
 void power_sleep() {
     Serial.flush();
     delay(20);                          // 让串口最后一帧发完
+
+    // 睡前按 A/B 当前静止电平动态配置唤醒极性：
+    // 若旋钮恰好停在低电平档位（如半周期 EC11 的 00 定位点），写死 LOW_LEVEL 会 0ms 秒醒、
+    // 导致控制器永远睡不下去并快速耗光电池。改为“与当前电平相反的电平触发”，
+    // 无论停在 00/01/10/11 哪种状态都能真正入睡，且任意方向拧动必醒。
+    gpio_wakeup_enable((gpio_num_t)PIN_EC11_A,
+                       digitalRead(PIN_EC11_A) == HIGH ? GPIO_INTR_LOW_LEVEL : GPIO_INTR_HIGH_LEVEL);
+    gpio_wakeup_enable((gpio_num_t)PIN_EC11_B,
+                       digitalRead(PIN_EC11_B) == HIGH ? GPIO_INTR_LOW_LEVEL : GPIO_INTR_HIGH_LEVEL);
+    gpio_wakeup_enable((gpio_num_t)PIN_EC11_KEY, GPIO_INTR_LOW_LEVEL);
+
     esp_light_sleep_start();            // 阻塞直到被 GPIO 唤醒
 }
