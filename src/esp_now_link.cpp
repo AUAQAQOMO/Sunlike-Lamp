@@ -30,17 +30,27 @@ volatile bool s_pairPending = false;
 uint8_t       s_pairMac[6]  = {0};
 volatile bool s_pingPending = false;
 
+// 重传去重状态：控制器重发同一指令时保持 seq 不变，窗口内重复 seq 直接忽略，
+// 防止 MAC ACK 丢失引发“单击开完瞬间又关”或“步进翻倍”。
+const uint32_t    CMD_DEDUP_WINDOW_MS = 1000;
+volatile bool     s_lastCmdSeqValid   = false;
+volatile uint8_t  s_lastCmdSeq        = 0;
+volatile uint32_t s_lastCmdRxMs       = 0;
+volatile bool     s_hasCmdActivity    = false;
+volatile uint32_t s_lastCmdActivityMs = 0;
+
 // ---------------------------------------------------------------------------
 // 命令队列
 //   ESP-NOW 回调跑在 WiFi 任务上下文，直接改 LightEngine 会与主循环的 update()
 //   竞争，所以回调里只入队，真正的动作放到 espnow_link_poll() 里执行。
+//   容量 32（实际可存 31 条）：即使主循环被 MQTT 重连短暂阻塞 2s 也不会溢出丢指令。
 // ---------------------------------------------------------------------------
 struct PendingCmd {
     uint8_t cmd;
     int8_t  delta;
 };
 
-const int QUEUE_LEN = 8;
+const int QUEUE_LEN = 32;
 PendingCmd s_queue[QUEUE_LEN];
 volatile int s_head = 0;
 volatile int s_tail = 0;
@@ -168,6 +178,7 @@ void onRecv(const uint8_t *mac, const uint8_t *data, int len) {
     if (m->msg_type == ESPNOW_MSG_PAIR_REQ) {
         memcpy(s_pairMac, m->mac, 6);
         s_pairPending = true;
+        s_lastCmdSeqValid = false;          // 控制器重启/重连后重置去重窗口
         return;
     }
 
@@ -182,8 +193,20 @@ void onRecv(const uint8_t *mac, const uint8_t *data, int len) {
             return;
         }
 
+        // 重传去重：同一指令重发时 seq 不变，窗口内直接丢弃
+        const uint32_t now = millis();
+        s_lastCmdActivityMs = now;
+        s_hasCmdActivity    = true;
+        if (s_lastCmdSeqValid && m->seq == s_lastCmdSeq &&
+            (uint32_t)(now - s_lastCmdRxMs) < CMD_DEDUP_WINDOW_MS) {
+            return;
+        }
+
         const int next = (s_head + 1) % QUEUE_LEN;
-        if (next != s_tail) {               // 队列满则丢弃（手速远达不到）
+        if (next != s_tail) {               // 仅成功入队后记录 seq，队列满时允许重传补入
+            s_lastCmdSeq      = m->seq;
+            s_lastCmdRxMs     = now;
+            s_lastCmdSeqValid = true;
             s_queue[s_head].cmd   = m->cmd;
             s_queue[s_head].delta = m->delta;
             s_head = next;
@@ -215,6 +238,7 @@ void espnow_link_begin() {
 
     // 关闭 WiFi 省电：默认 modem sleep 会让 ESP-NOW 收包延迟 100~300ms，
     // 旋钮会明显"发涩"。台灯是插电设备，不需要省这点电。
+    WiFi.setSleep(false);
     esp_wifi_set_ps(WIFI_PS_NONE);
 
     if (s_paired) {
@@ -245,6 +269,7 @@ void espnow_link_resume() {
         return;
     }
     esp_now_register_recv_cb(onRecv);
+    WiFi.setSleep(false);
     esp_wifi_set_ps(WIFI_PS_NONE);
 
     if (s_paired) {
@@ -304,6 +329,13 @@ bool espnow_link_paired() {
     return s_paired;
 }
 
+bool espnow_link_recently_active(uint32_t window_ms) {
+    if (!s_enabled || !s_hasCmdActivity) {
+        return false;
+    }
+    return (uint32_t)(millis() - s_lastCmdActivityMs) < window_ms;
+}
+
 void espnow_link_get_peer(uint8_t mac_out[6]) {
     memcpy(mac_out, s_peer, 6);
 }
@@ -314,6 +346,7 @@ void espnow_link_clear() {
     }
     memset(s_peer, 0, 6);
     s_paired = false;
+    s_lastCmdSeqValid = false;
 
     Preferences p;
     if (p.begin(NVS_NS, false)) {

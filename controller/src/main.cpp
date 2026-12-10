@@ -4,10 +4,10 @@
 // 职责：采集 EC11 → 合并成增量 → 通过 ESP-NOW 发给台灯；
 //       处理配对、断链重扫、无操作休眠。
 //
-// 与台灯本体完全相同的交互：
-//   旋转        调亮度
-//   按住 + 旋转 调色温
+// 与台灯本体保持一致的交互：
+//   直接旋转    调亮度 / 调色温（由双击切换，默认调亮度）
 //   单击        开/关
+//   双击        切换 亮度 / 色温 调节模式
 //   长按 5s     清除配对并重启（灯闪不了，只能靠台灯不再响应来判断）
 // ============================================================================
 #include <Arduino.h>
@@ -24,6 +24,7 @@ static Rotary g_rotary;
 static int      s_accBright  = 0;
 static int      s_accCct     = 0;
 static uint32_t s_lastSendMs = 0;
+static bool     s_cctMode    = false;   // false=调亮度（默认），true=调色温（双击切换）
 
 static uint32_t s_lastActiveMs = 0;
 
@@ -89,11 +90,18 @@ void loop() {
     espnow_poll();
     g_rotary.poll();
 
-    // ---- 旋转：默认调亮度，按住旋转调色温 ----
+    // ---- 双击：切换 亮度 / 色温 调节模式 ----
+    if (g_rotary.takeDoubleClick()) {
+        s_lastActiveMs = millis();
+        s_cctMode = !s_cctMode;
+        Serial.printf("[KEY] 双击切换调节模式 -> %s\n", s_cctMode ? "色温" : "亮度");
+    }
+
+    // ---- 旋转：按当前模式调亮度或调色温（双击切换）----
     const int steps = g_rotary.takeSteps();
     if (steps != 0) {
         s_lastActiveMs = millis();
-        if (g_rotary.keyHeld()) {
+        if (s_cctMode) {
             s_accCct += steps;
         } else {
             s_accBright += steps;
@@ -123,11 +131,14 @@ void loop() {
     const uint32_t now = millis();
     if (now - lastCheckMs >= SLEEP_CHECK_MS) {
         lastCheckMs = now;
-        if (now - s_lastActiveMs >= SLEEP_IDLE_MS) {
-            flushPending();             // 睡前把命令发完
+        if (now - s_lastActiveMs >= SLEEP_IDLE_MS &&
+            s_accBright == 0 && s_accCct == 0 && !espnow_busy()) {
             power_sleep();              // 阻塞直到被旋钮/按键唤醒
 
-            espnow_resume();            // 重建 ESP-NOW（light sleep 会暂停 WiFi）
+            // 唤醒瞬间立刻采一次 EC11，避免先重建射频耗时 20ms 吞掉首下操作；
+            // 随后轻量恢复信道/心跳，若首包发送失败则由状态机自动重建 ESP-NOW 并重发。
+            g_rotary.poll();
+            espnow_on_wakeup();
             s_lastActiveMs = millis();
             Serial.println(F("[PWR] 已唤醒"));
         }

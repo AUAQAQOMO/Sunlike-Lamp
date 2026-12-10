@@ -14,19 +14,55 @@ namespace {
 
 enum LinkState { ST_SCANNING, ST_PAIRED };
 
+enum TxStatus : uint8_t {
+    TX_IDLE = 0,
+    TX_WAITING_CB,
+    TX_RETRY_WAIT
+};
+
+enum TxKind : uint8_t {
+    TX_KIND_NONE = 0,
+    TX_KIND_CMD,
+    TX_KIND_PING
+};
+
+struct TxItem {
+    uint8_t cmd;
+    int8_t  delta;
+    uint8_t seq;
+};
+
+const int TX_QUEUE_LEN = 8;
+
 uint8_t s_broadcast[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 
-uint8_t   s_peer[6]      = {0};
-uint8_t   s_channel      = 1;
-uint8_t   s_scan_ch      = ESPNOW_SCAN_START_CH;
-uint32_t  s_scan_ms      = 0;
-uint32_t  s_last_ping_ms = 0;
-uint32_t  s_ping_sent_ms = 0;
-bool      s_ping_waiting = false;
-uint8_t   s_ping_fail    = 0;
-uint16_t  s_seq          = 0;
-bool      s_need_save    = false;
-LinkState s_state        = ST_SCANNING;
+uint8_t   s_peer[6]        = {0};
+uint8_t   s_channel        = 1;
+uint8_t   s_scan_ch        = ESPNOW_SCAN_START_CH;
+uint32_t  s_scan_ms        = 0;
+uint32_t  s_last_ping_ms   = 0;
+uint32_t  s_ping_sent_ms   = 0;
+bool      s_ping_waiting   = false;
+uint8_t   s_ping_fail      = 0;
+uint8_t   s_seq            = 0;
+bool      s_need_save      = false;
+bool      s_justWoke       = false;
+LinkState s_state          = ST_SCANNING;
+
+// 待发命令队列 + 单包在途状态机（保证顺序发送不撞包，失败同 seq 重传）
+TxItem    s_txQueue[TX_QUEUE_LEN];
+int       s_txHead         = 0;
+int       s_txTail         = 0;
+TxStatus  s_txStatus       = TX_IDLE;
+uint8_t   s_txRetries      = 0;
+uint8_t   s_txConsecFail   = 0;
+uint32_t  s_txSentMs       = 0;
+uint32_t  s_txRetryAtMs    = 0;
+
+// 发送回调状态（onSend 运行在 WiFi 任务上下文，仅置位 volatile 标志）
+volatile TxKind s_txKind   = TX_KIND_NONE;
+volatile bool   s_txCbDone = false;
+volatile bool   s_txCbOk   = false;
 
 // ESP-NOW 回调运行在 WiFi 任务上下文，里面调用 esp_now_add_peer()/del_peer()/
 // esp_wifi_set_channel() 会二次加锁（可能死锁），所以回调只记录，主循环执行。
@@ -96,8 +132,22 @@ void savePairing() {
     p.end();
 }
 
-// 组包并发送
-bool sendRaw(const uint8_t *dst, uint8_t msgType, uint8_t cmd, int8_t delta) {
+inline bool txQueueEmpty() {
+    return s_txHead == s_txTail;
+}
+
+void clearTxQueue() {
+    s_txHead       = 0;
+    s_txTail       = 0;
+    s_txStatus     = TX_IDLE;
+    s_txRetries    = 0;
+    s_txConsecFail = 0;
+    s_txKind       = TX_KIND_NONE;
+    s_txCbDone     = false;
+}
+
+// 组包并发送（显式传入 seq，重传时保持相同序号以便主板去重）
+bool sendPacket(const uint8_t *dst, uint8_t msgType, uint8_t cmd, int8_t delta, uint8_t seq) {
     espnow_msg_t msg = {};
     msg.magic    = ESPNOW_PROTO_MAGIC;
     msg.ver      = ESPNOW_PROTO_VER;
@@ -107,13 +157,13 @@ bool sendRaw(const uint8_t *dst, uint8_t msgType, uint8_t cmd, int8_t delta) {
     msg.channel  = s_channel;
     msg.cmd      = cmd;
     msg.delta    = delta;
-    msg.seq      = (uint8_t)(s_seq++ & 0xFF);
+    msg.seq      = seq;
 
     return esp_now_send(dst, (uint8_t *)&msg, sizeof(msg)) == ESP_OK;
 }
 
-// 进入扫描；已配对时从“上次成功的信道”开始，802ms 内就能重连，
-// 不必每次都从 1 号信道扫起（最坏要等 10 秒）。
+// 进入扫描；已配对时从“上次成功的信道”开始，200ms 内就能重连，
+// 不必每次都从 1 号信道扫起。
 void enterScan(uint8_t startCh) {
     s_state        = ST_SCANNING;
     s_scan_ch      = (startCh >= ESPNOW_SCAN_START_CH && startCh <= ESPNOW_SCAN_END_CH)
@@ -122,6 +172,7 @@ void enterScan(uint8_t startCh) {
     s_scan_ms      = 0;
     s_ping_waiting = false;
     s_ping_fail    = 0;
+    clearTxQueue();
 }
 
 // 广播配对请求，并带上“我正在哪个信道”，方便双方尽早对齐
@@ -133,9 +184,72 @@ void sendPairReq() {
     msg.dev_id   = ESPNOW_DEV_CTRL;
     WiFi.macAddress(msg.mac);
     msg.channel  = s_scan_ch;
-    msg.seq      = (uint8_t)(s_seq++ & 0xFF);
+    msg.seq      = s_seq++;
 
     esp_now_send(s_broadcast, (uint8_t *)&msg, sizeof(msg));
+}
+
+// ---------------------------------------------------------------------------
+// 发送回调（IDF 4.4 签名）：只记录 MAC 层 ACK 结果，不做加锁调用
+// ---------------------------------------------------------------------------
+void onSend(const uint8_t *mac, esp_now_send_status_t status) {
+    if (mac == nullptr || s_txKind == TX_KIND_NONE) {
+        return;
+    }
+    if (memcmp(mac, s_peer, 6) != 0) {
+        return;
+    }
+    s_txCbOk   = (status == ESP_NOW_SEND_SUCCESS);
+    s_txCbDone = true;
+}
+
+// 处理一次单播指令发送失败：唤醒后首包失败先重建 ESP-NOW；否则按次数退避重传，
+// 连续多条指令彻底失败后立刻切回扫描（优先从当前已知信道开始）。
+void handleCmdSendFail(uint32_t now) {
+    if (s_justWoke) {
+        s_justWoke = false;
+        Serial.println(F("[NOW] 唤醒首包发送失败，重建 ESP-NOW 并重发"));
+        espnow_resume();
+        s_txRetries++;
+        s_txStatus    = TX_RETRY_WAIT;
+        s_txRetryAtMs = now + 5;
+        return;
+    }
+
+    if (s_txRetries < ESPNOW_TX_MAX_RETRIES) {
+        s_txRetries++;
+        s_txStatus    = TX_RETRY_WAIT;
+        s_txRetryAtMs = now + ESPNOW_TX_RETRY_DELAY_MS;
+        return;
+    }
+
+    // 该条指令已耗尽重传次数：丢弃队头并累计连续失败
+    s_txHead    = (s_txHead + 1) % TX_QUEUE_LEN;
+    s_txStatus  = TX_IDLE;
+    s_txRetries = 0;
+
+    if (++s_txConsecFail >= ESPNOW_TX_FAIL_RESCAN) {
+        Serial.println(F("[NOW] 连续发送失败，开始快速重扫信道"));
+        enterScan(s_channel);
+    }
+}
+
+void startSendHeadCmd(uint32_t now) {
+    if (txQueueEmpty()) {
+        s_txStatus = TX_IDLE;
+        return;
+    }
+    const TxItem &it = s_txQueue[s_txHead];
+    s_txCbDone = false;
+    s_txCbOk   = false;
+    s_txKind   = TX_KIND_CMD;
+    s_txSentMs = now;
+    s_txStatus = TX_WAITING_CB;
+
+    if (!sendPacket(s_peer, ESPNOW_MSG_CMD, it.cmd, it.delta, it.seq)) {
+        s_txKind = TX_KIND_NONE;
+        handleCmdSendFail(now);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -160,6 +274,8 @@ void handlePairResp() {
         s_last_ping_ms = millis();
         s_ping_waiting = false;
         s_ping_fail    = 0;
+        s_txConsecFail = 0;
+        s_justWoke     = false;
     }
     s_need_save = true;
 }
@@ -236,8 +352,10 @@ void espnow_init() {
         return;
     }
     esp_now_register_recv_cb(onRecv);
+    esp_now_register_send_cb(onSend);
 
     // 关闭省电，否则收包延迟可达数百毫秒
+    WiFi.setSleep(false);
     esp_wifi_set_ps(WIFI_PS_NONE);
 
     // 广播地址必须登记为 peer，否则无法发送广播包
@@ -249,12 +367,12 @@ void espnow_init() {
         addPeer(s_peer, s_channel);
         Serial.printf("[NOW] 尝试重连：%s 信道 %d\n",
                       macToStr(s_peer).c_str(), s_channel);
-        sendRaw(s_peer, ESPNOW_MSG_PAIR_REQ, 0, 0);
+        sendPacket(s_peer, ESPNOW_MSG_PAIR_REQ, 0, 0, s_seq++);
     } else {
         Serial.println(F("[NOW] 未配对，开始扫描信道"));
     }
 
-    // 已配对就从上次的信道开始扫（800ms 内可重连）；未配对从 1 号信道开始
+    // 已配对就从上次的信道开始扫（200ms 内可重连）；未配对从 1 号信道开始
     enterScan(macIsZero(s_peer) ? ESPNOW_SCAN_START_CH : s_channel);
 }
 
@@ -278,6 +396,10 @@ void espnow_poll() {
 
     // ---------------- 扫描配对 ----------------
     if (s_state == ST_SCANNING) {
+        if (s_justWoke) {
+            s_justWoke = false;
+            espnow_resume();
+        }
         if (now - s_scan_ms < ESPNOW_SCAN_DWELL_MS) {
             return;
         }
@@ -292,23 +414,85 @@ void espnow_poll() {
         return;
     }
 
+    // ---------------- 已配对：发送回调与可靠重传 ----------------
+    if (s_txKind == TX_KIND_PING) {
+        if (s_txCbDone || (uint32_t)(now - s_txSentMs) >= ESPNOW_TX_TIMEOUT_MS) {
+            const bool ok = s_txCbDone && s_txCbOk;
+            s_txCbDone = false;
+            s_txKind   = TX_KIND_NONE;
+            if (ok) {
+                s_justWoke = false;
+            } else if (s_justWoke) {
+                s_justWoke = false;
+                espnow_resume();
+            }
+        }
+    }
+
+    if (s_txStatus == TX_WAITING_CB) {
+        if (s_txCbDone || (uint32_t)(now - s_txSentMs) >= ESPNOW_TX_TIMEOUT_MS) {
+            const bool ok = s_txCbDone && s_txCbOk;
+            s_txCbDone = false;
+            s_txKind   = TX_KIND_NONE;
+
+            if (ok) {
+                s_txHead       = (s_txHead + 1) % TX_QUEUE_LEN;
+                s_txStatus     = TX_IDLE;
+                s_txRetries    = 0;
+                s_txConsecFail = 0;
+                s_justWoke     = false;
+                // 刚收到台灯的 MAC 层 ACK，说明链路与信道均健康，顺带顺延 PING 计时
+                s_ping_fail    = 0;
+                if (!s_ping_waiting) {
+                    s_last_ping_ms = now;
+                }
+            } else {
+                handleCmdSendFail(now);
+                if (s_state != ST_PAIRED) {
+                    return;
+                }
+            }
+        }
+    } else if (s_txStatus == TX_RETRY_WAIT) {
+        if (s_txKind == TX_KIND_NONE && (int32_t)(now - s_txRetryAtMs) >= 0) {
+            startSendHeadCmd(now);
+            if (s_state != ST_PAIRED) {
+                return;
+            }
+        }
+    }
+
+    if (s_txStatus == TX_IDLE && s_txKind == TX_KIND_NONE && !txQueueEmpty()) {
+        startSendHeadCmd(now);
+        if (s_state != ST_PAIRED) {
+            return;
+        }
+    }
+
     // ---------------- 已配对：在线探测 ----------------
     if (s_ping_waiting) {
-        if (now - s_ping_sent_ms >= ESPNOW_PING_TIMEOUT_MS) {
+        if ((uint32_t)(now - s_ping_sent_ms) >= ESPNOW_PING_TIMEOUT_MS) {
             s_ping_waiting = false;
             if (++s_ping_fail >= ESPNOW_PING_FAIL_LIMIT) {
                 Serial.println(F("[NOW] 台灯无响应，开始重扫信道"));
-                enterScan(ESPNOW_SCAN_START_CH);
+                enterScan(s_channel);
             }
         }
         return;
     }
 
-    if (now - s_last_ping_ms >= ESPNOW_PING_INTERVAL_MS) {
+    if (s_txStatus == TX_IDLE && s_txKind == TX_KIND_NONE && txQueueEmpty() &&
+        (uint32_t)(now - s_last_ping_ms) >= ESPNOW_PING_INTERVAL_MS) {
         s_last_ping_ms = now;
         s_ping_sent_ms = now;
         s_ping_waiting = true;
-        sendRaw(s_peer, ESPNOW_MSG_CMD, ESPNOW_CMD_PING, 0);
+        s_txCbDone     = false;
+        s_txCbOk       = false;
+        s_txKind       = TX_KIND_PING;
+        s_txSentMs     = now;
+        if (!sendPacket(s_peer, ESPNOW_MSG_CMD, ESPNOW_CMD_PING, 0, s_seq++)) {
+            s_txKind = TX_KIND_NONE;
+        }
     }
 }
 
@@ -316,11 +500,42 @@ bool espnow_paired() {
     return s_state == ST_PAIRED;
 }
 
+bool espnow_busy() {
+    return s_txStatus != TX_IDLE || s_txKind != TX_KIND_NONE || !txQueueEmpty();
+}
+
 bool espnow_send_command(uint8_t cmd, int8_t delta) {
     if (s_state != ST_PAIRED) {
         return false;
     }
-    return sendRaw(s_peer, ESPNOW_MSG_CMD, cmd, delta);
+
+    // 若队列尾部有一条「尚未发送」的同类旋转增量，直接合并（不修改正在重传的队头！）
+    const bool isNudge = (cmd == ESPNOW_CMD_NUDGE_BRIGHT || cmd == ESPNOW_CMD_NUDGE_CCT);
+    if (isNudge && !txQueueEmpty()) {
+        const int lastIdx = (s_txTail + TX_QUEUE_LEN - 1) % TX_QUEUE_LEN;
+        const bool tailUnsent = (lastIdx != s_txHead) || (s_txStatus == TX_IDLE);
+        if (tailUnsent && s_txQueue[lastIdx].cmd == cmd) {
+            int merged = (int)s_txQueue[lastIdx].delta + (int)delta;
+            if (merged >  ESPNOW_DELTA_LIMIT) merged =  ESPNOW_DELTA_LIMIT;
+            if (merged < -ESPNOW_DELTA_LIMIT) merged = -ESPNOW_DELTA_LIMIT;
+            if (merged == 0) {
+                s_txTail = lastIdx;
+            } else {
+                s_txQueue[lastIdx].delta = (int8_t)merged;
+            }
+            return true;
+        }
+    }
+
+    const int next = (s_txTail + 1) % TX_QUEUE_LEN;
+    if (next == s_txHead) {
+        return false;
+    }
+    s_txQueue[s_txTail].cmd   = cmd;
+    s_txQueue[s_txTail].delta = delta;
+    s_txQueue[s_txTail].seq   = s_seq++;
+    s_txTail = next;
+    return true;
 }
 
 void espnow_clear_pairing() {
@@ -343,8 +558,25 @@ void espnow_clear_pairing() {
     Serial.println(F("[NOW] 配对信息已清除"));
 }
 
+void espnow_on_wakeup() {
+    // 唤醒瞬间不做耗时的 deinit/init，先轻量恢复信道与心跳，让主循环第一时间采完 EC11；
+    // 若首包发送失败，状态机会自动调用 espnow_resume() 重建并重发同一指令。
+    WiFi.setSleep(false);
+    esp_wifi_set_ps(WIFI_PS_NONE);
+    if (!macIsZero(s_peer)) {
+        esp_wifi_set_channel(s_channel, WIFI_SECOND_CHAN_NONE);
+    }
+
+    s_ping_waiting = false;
+    s_ping_fail    = 0;
+    s_last_ping_ms = millis();
+    s_scan_ms      = 0;
+    s_justWoke     = true;
+}
+
 void espnow_resume() {
-    // light sleep 会暂停 WiFi/ESP-NOW，唤醒后最稳妥的做法是整体重建一次
+    // 完整重建 ESP-NOW 协议栈（注意保留 s_txQueue，确保唤醒后的指令可继续重发）
+    WiFi.setSleep(false);
     esp_wifi_set_ps(WIFI_PS_NONE);
 
     esp_now_deinit();
@@ -353,6 +585,7 @@ void espnow_resume() {
         return;
     }
     esp_now_register_recv_cb(onRecv);
+    esp_now_register_send_cb(onSend);
 
     addPeer(s_broadcast, 0);
     if (!macIsZero(s_peer)) {
@@ -365,6 +598,8 @@ void espnow_resume() {
     s_ping_fail    = 0;
     s_last_ping_ms = millis();
     s_scan_ms      = 0;
+    s_txKind       = TX_KIND_NONE;
+    s_txCbDone     = false;
 }
 
 uint8_t espnow_channel() {

@@ -15,6 +15,7 @@
 // ============================================================================
 #include <Arduino.h>
 #include <WiFi.h>
+#include <esp_wifi.h>
 #include <PubSubClient.h>
 #include <ArduinoOTA.h>
 #include <math.h>
@@ -29,17 +30,34 @@ extern LightEngine g_light;
 
 namespace {
 
-bool     s_enabled      = false;   // 网络栈是否已启动（含配网）
-bool     s_cloud        = false;   // 是否具备云端凭证
-bool     s_ota_started  = false;
-bool     s_subscribed   = false;
-uint32_t s_last_report  = 0;
-uint32_t s_last_wifi_ms = 0;
-uint32_t s_last_mqtt_ms = 0;
-uint32_t s_last_sub_ms  = 0;
+bool     s_enabled             = false;   // 网络栈是否已启动（含配网）
+bool     s_cloud               = false;   // 是否具备云端凭证
+bool     s_has_wifi_cred       = false;   // 是否存在可用 WiFi 凭证（无凭证时不反复扫信道）
+bool     s_wifi_connected_prev = false;   // 记录连接边沿，连上路由器后立即重关 WiFi 省电
+bool     s_wifi_connecting     = false;   // 当前是否处于限时连网扫描窗口内
+uint8_t  s_wifi_fail_count     = 0;       // 连续连网失败次数（用于阶梯退避）
+uint8_t  s_last_wifi_ch        = 1;       // 断网后锁定供 ESP-NOW 使用的信道（默认 1，连过后记路由器信道）
+bool     s_ota_started         = false;
+bool     s_subscribed          = false;
+uint32_t s_last_report         = 0;
+uint32_t s_wifi_attempt_ms     = 0;       // 本轮连网尝试开始时刻
+uint32_t s_wifi_next_try_ms    = 0;       // 静默期结束、允许下次重连的时刻
+uint32_t s_last_mqtt_ms        = 0;
+uint32_t s_last_sub_ms         = 0;
 
 // MQTT 重连间隔：与 2s 的连接超时配合，把断网时对主循环的占用压到约 20%
-const uint32_t MQTT_RETRY_MS = 8000;
+const uint32_t MQTT_RETRY_MS            = 8000;
+
+// 有凭证但无网时的限时连网 + 静默锁信道参数：
+// 关闭底层自动无限重连（否则 STA 会在 1~13 信道死循环扫频，无线旋钮 100% 失联），
+// 改为短窗口尝试连网 -> 失败即停扫并锁定单信道供 ESP-NOW 稳定工作 -> 阶梯退避后再探网。
+const uint32_t WIFI_CONNECT_WINDOW_MS   = 10000;   // 单次连网窗口上限（足够弱网 DHCP）
+const uint32_t WIFI_FAST_FAIL_MIN_MS    = 3000;    // 明确 NO_AP/CONNECT_FAILED 时提前停扫
+const uint32_t WIFI_DROP_RETRY_DELAY_MS = 15000;   // 运行中断网后先锁信道静默 15s 再重连
+const uint32_t WIFI_COOLDOWN_1_MS       = 30000;   // 第 1 次失败静默 30s（兼顾停电同时开机）
+const uint32_t WIFI_COOLDOWN_2_MS       = 60000;   // 第 2 次失败静默 60s
+const uint32_t WIFI_COOLDOWN_MAX_MS     = 180000;  // 持续无网静默 3 分钟（>95% 时间稳定在单信道）
+const uint32_t WIFI_DEFER_ESPNOW_MS     = 15000;   // 无线旋钮 15s 内有操作时延后后台扫网
 
 // 上一次成功上报的值，用于去重（云端按消息条数计费，能少发就少发）
 int32_t  s_last_pw  = -1;
@@ -146,22 +164,88 @@ void onMqttMessage(char * topic, byte * payload, unsigned int len) {
     app_link_report(false);
 }
 
+// 启用 ESP-NOW 时必须彻底关闭 WiFi Modem Sleep：
+// Arduino WiFi 连上路由器后会恢复默认省电，导致主板间歇休眠漏收无线旋钮指令。
+void disableWifiPowerSaveIfNeeded() {
+#if ENABLE_ESP_NOW
+    WiFi.setSleep(false);
+    esp_wifi_set_ps(WIFI_PS_NONE);
+#endif
+}
+
+// 停止 STA 扫频并把射频锁定在固定信道，确保离线时无线旋钮不受信道跳变影响
+void stopWiFiScanAndLockChannel() {
+    WiFi.disconnect(false);                 // 保留 STA 与 NVS 凭证，仅停止扫频/握手
+    disableWifiPowerSaveIfNeeded();
+#if ENABLE_ESP_NOW
+    esp_wifi_set_channel(s_last_wifi_ch, WIFI_SECOND_CHAN_NONE);
+#endif
+}
+
+// 发起一次有界 WiFi 连接尝试（调用前已确认 s_has_wifi_cred == true）
+void beginWiFiAttempt(uint32_t now, bool logVerbose) {
+    disableWifiPowerSaveIfNeeded();
+    if (s_prov.valid()) {
+        WiFi.begin(s_prov.ssid.c_str(), s_prov.pswd.c_str());
+        if (logVerbose) {
+            Serial.printf("[NET] 连接 WiFi：%s（App 配网）\n", s_prov.ssid.c_str());
+        } else {
+            Serial.printf("[NET] 后台重试连接 WiFi：%s\n", s_prov.ssid.c_str());
+        }
+    } else if (strlen(LOCAL_WIFI_SSID) >= 1) {
+        WiFi.begin(LOCAL_WIFI_SSID, LOCAL_WIFI_PASSWORD);
+        if (logVerbose) {
+            Serial.printf("[NET] 连接 WiFi：%s\n", LOCAL_WIFI_SSID);
+        } else {
+            Serial.printf("[NET] 后台重试连接 WiFi：%s\n", LOCAL_WIFI_SSID);
+        }
+    } else {
+        WiFi.begin();                       // 无参调用 = 使用 NVS 中已保存的凭证
+        if (logVerbose) {
+            Serial.println(F("[NET] 连接 WiFi：使用芯片内已保存的凭证"));
+        } else {
+            Serial.println(F("[NET] 后台重试连接 WiFi（芯片已保存凭证）"));
+        }
+    }
+    s_wifi_connecting = true;
+    s_wifi_attempt_ms = now;
+}
+
+uint32_t wifiCooldownForFailures(uint8_t fails) {
+    if (fails <= 1) return WIFI_COOLDOWN_1_MS;
+    if (fails == 2) return WIFI_COOLDOWN_2_MS;
+    return WIFI_COOLDOWN_MAX_MS;
+}
+
 // ---------------------------------------------------------------------------
 // WiFi：优先用 App 配网下发的，其次 config.h 里写死的，最后复用芯片 NVS
+//       * 关闭底层 AutoReconnect，避免路由器离线时 STA 在 1~13 信道无限扫频拖垮 ESP-NOW；
+//       * 无任何凭证时直接静默锁定信道 1；有凭证时走限时连接 + 静默锁信道 + 阶梯退避重连。
 // ---------------------------------------------------------------------------
 void startWiFi() {
     WiFi.mode(WIFI_STA);
-    if (s_prov.valid()) {
-        WiFi.begin(s_prov.ssid.c_str(), s_prov.pswd.c_str());
-        Serial.printf("[NET] 连接 WiFi：%s（App 配网）\n", s_prov.ssid.c_str());
-    } else if (strlen(LOCAL_WIFI_SSID) >= 1) {
-        WiFi.begin(LOCAL_WIFI_SSID, LOCAL_WIFI_PASSWORD);
-        Serial.printf("[NET] 连接 WiFi：%s\n", LOCAL_WIFI_SSID);
+    WiFi.setAutoReconnect(false);
+    disableWifiPowerSaveIfNeeded();
+    s_wifi_connected_prev = false;
+    s_wifi_connecting     = false;
+    s_wifi_fail_count     = 0;
+
+    if (s_prov.valid() || strlen(LOCAL_WIFI_SSID) >= 1) {
+        s_has_wifi_cred = true;
     } else {
-        WiFi.begin();                       // 无参调用 = 使用 NVS 中已保存的凭证
-        Serial.println(F("[NET] 连接 WiFi：使用芯片内已保存的凭证"));
+        wifi_config_t conf = {};
+        s_has_wifi_cred = (esp_wifi_get_config(WIFI_IF_STA, &conf) == ESP_OK &&
+                           conf.sta.ssid[0] != '\0');
     }
-    s_last_wifi_ms = millis();
+
+    const uint32_t now = millis();
+    if (s_has_wifi_cred) {
+        beginWiFiAttempt(now, true);
+    } else {
+        stopWiFiScanAndLockChannel();
+        Serial.printf("[NET] 无 WiFi 凭证，保持 STA 静默（固定信道 %d 供 ESP-NOW 使用）\n",
+                      (int)s_last_wifi_ch);
+    }
 }
 
 void mqttReconnect() {
@@ -256,7 +340,23 @@ void app_link_begin() {
 // ---------------------------------------------------------------------------
 void app_link_run() {
     if (s_enabled) {
-        if (WiFi.status() == WL_CONNECTED) {
+        const wl_status_t st = WiFi.status();
+        const uint32_t now   = millis();
+
+        if (st == WL_CONNECTED) {
+            if (!s_wifi_connected_prev) {
+                s_wifi_connected_prev = true;
+                s_wifi_connecting     = false;
+                s_wifi_fail_count     = 0;
+                // 路由器握手完成后协议栈可能重新开启 Modem Sleep，这里立即再次关闭
+                disableWifiPowerSaveIfNeeded();
+                const int ch = WiFi.channel();
+                if (ch >= 1 && ch <= 13) {
+                    s_last_wifi_ch = (uint8_t)ch;
+                }
+                Serial.printf("[NET] WiFi 已连接，信道 %d，IP %s\n",
+                              ch, WiFi.localIP().toString().c_str());
+            }
             if (s_cloud) {
                 if (!s_mqtt.connected()) {
                     s_subscribed = false;
@@ -265,14 +365,48 @@ void app_link_run() {
                 s_mqtt.loop();
                 if (s_mqtt.connected()) subscribeTick();
             }
-        } else if (millis() - s_last_wifi_ms >= 30000) {
-            // WiFi 掉了：先断开 MQTT（否则会拿着失效的 socket 一直重连），再让 WiFi 重连。
-            // 这里刻意不用 WiFi.disconnect() + startWiFi()：那样会打断正在进行的连接尝试，
-            // 弱信号环境下握手本来就要十几秒，被打断后会永远连不上。
-            if (s_mqtt.connected()) s_mqtt.disconnect();
-            Serial.println(F("[NET] WiFi 30s 未连上，重新发起连接"));
-            WiFi.reconnect();
-            s_last_wifi_ms = millis();
+        } else if (s_has_wifi_cred) {
+            if (s_wifi_connected_prev) {
+                // 运行中断网：先断 MQTT 并立刻停扫锁回原信道，保证无线旋钮不断联
+                s_wifi_connected_prev = false;
+                if (s_mqtt.connected()) s_mqtt.disconnect();
+                stopWiFiScanAndLockChannel();
+                s_wifi_connecting  = false;
+                s_wifi_fail_count  = 0;
+                s_wifi_next_try_ms = now + WIFI_DROP_RETRY_DELAY_MS;
+                Serial.printf("[NET] WiFi 已断开，锁定信道 %d 维持无线旋钮（%lus 后重试）\n",
+                              (int)s_last_wifi_ch,
+                              (unsigned long)(WIFI_DROP_RETRY_DELAY_MS / 1000));
+            } else if (s_wifi_connecting) {
+                // 有界连网窗口：明确找不到 AP/鉴权失败则提前收手，否则最多等 10s
+                const uint32_t elapsed = (uint32_t)(now - s_wifi_attempt_ms);
+                const bool fastFail = (st == WL_NO_SSID_AVAIL || st == WL_CONNECT_FAILED) &&
+                                      elapsed >= WIFI_FAST_FAIL_MIN_MS;
+                if (fastFail || elapsed >= WIFI_CONNECT_WINDOW_MS) {
+                    stopWiFiScanAndLockChannel();
+                    s_wifi_connecting = false;
+                    if (s_wifi_fail_count < 10) {
+                        s_wifi_fail_count++;
+                    }
+                    const uint32_t cooldown = wifiCooldownForFailures(s_wifi_fail_count);
+                    s_wifi_next_try_ms = now + cooldown;
+                    Serial.printf("[NET] WiFi 暂不可达，停止扫频并锁定信道 %d 供无线旋钮使用（%lus 后重试）\n",
+                                  (int)s_last_wifi_ch,
+                                  (unsigned long)(cooldown / 1000));
+                }
+            } else if ((int32_t)(now - s_wifi_next_try_ms) >= 0) {
+                // 静默期满：若用户刚操作过无线旋钮，则延后扫网，避免打断当前调光
+                const bool ctrlBusy =
+#if ENABLE_ESP_NOW
+                    espnow_link_recently_active(WIFI_DEFER_ESPNOW_MS);
+#else
+                    false;
+#endif
+                if (!ctrlBusy) {
+                    if (s_mqtt.connected()) s_mqtt.disconnect();
+                    beginWiFiAttempt(now, false);
+                }
+            }
         }
     }
 

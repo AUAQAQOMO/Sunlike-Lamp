@@ -16,7 +16,8 @@
 // 2. 交互参数（与台灯本体保持一致的手感）
 // ============================================================================
 #define KEY_DEBOUNCE_MS      25
-#define CLICK_MAX_MS         600     // 按下短于此值且未旋转 -> 单击（开关）
+#define CLICK_MAX_MS         600     // 单次按下短于此值 -> 短按
+#define DOUBLE_CLICK_MS      350     // 两次短按间隔小于此值 -> 双击（切换亮度/色温模式）
 #define LONGPRESS_MS         5000    // 长按 5s -> 清除配对并重启
 #define ENC_TICKS_PER_DETENT 4       // EC11 一格 = 4 个正交边沿
 // A/B 引脚与台灯正好互换，若发现顺时针变成调暗/调暖，把这里改成 -1
@@ -25,14 +26,18 @@
 // ============================================================================
 // 3. ESP-NOW 通信与配对
 // ============================================================================
-#define ESPNOW_SCAN_START_CH      1     // 扫描起始信道
-#define ESPNOW_SCAN_END_CH        13    // 扫描结束信道（中国区 1-13）
-#define ESPNOW_SCAN_DWELL_MS      800   // 每个信道驻留时间
-#define ESPNOW_CMD_MIN_INTERVAL_MS 25   // 命令最小发送间隔（期间的增量会合并）
-#define ESPNOW_PING_INTERVAL_MS   30000 // 在线探测周期
-#define ESPNOW_PING_TIMEOUT_MS    1500  // 探测应答超时
-#define ESPNOW_PING_FAIL_LIMIT    2     // 连续失败几次后开始重扫信道
-#define ESPNOW_DELTA_LIMIT        100   // 单次发送的增量上限（防止越界）
+#define ESPNOW_SCAN_START_CH       1     // 扫描起始信道
+#define ESPNOW_SCAN_END_CH         13    // 扫描结束信道（中国区 1-13）
+#define ESPNOW_SCAN_DWELL_MS       200   // 每个信道驻留时间（全 13 信道仅需 ~2.6s）
+#define ESPNOW_CMD_MIN_INTERVAL_MS 25    // 命令最小发送间隔（期间的增量会合并）
+#define ESPNOW_PING_INTERVAL_MS    30000 // 在线探测周期
+#define ESPNOW_PING_TIMEOUT_MS     3000  // 探测应答超时（高于主板 MQTT 2s 阻塞超时，防误判掉线）
+#define ESPNOW_PING_FAIL_LIMIT     2     // 连续失败几次后开始重扫信道
+#define ESPNOW_TX_MAX_RETRIES      3     // 单条指令 MAC 层失败后的最大重传次数（保持相同 seq 去重）
+#define ESPNOW_TX_RETRY_DELAY_MS   18    // 重传退避间隔（ms）
+#define ESPNOW_TX_TIMEOUT_MS       80    // 发送回调兜底超时（ms）
+#define ESPNOW_TX_FAIL_RESCAN      2     // 连续几条指令彻底失败后立即触发重扫信道
+#define ESPNOW_DELTA_LIMIT         100   // 单次发送的增量上限（防止越界）
 
 // ============================================================================
 // 4. 休眠

@@ -9,11 +9,11 @@
 //   * 人手最快约 20~60 格/秒，主循环 1ms 轮询（1kHz）远超所需
 //   * 正交 4 状态机天然抗抖动，掉一个边沿也能在环回时自动纠正方向
 //
-// 交互映射：
-//   旋转           -> 调亮度
-//   按住 + 旋转    -> 调色温
+// 交互映射（与台灯本体保持一致）：
+//   旋转           -> 调亮度 / 调色温（由双击切换模式，默认调亮度）
 //   单击（<600ms） -> 开/关灯
-//   长按 5s        -> 闪烁提示 + 重置配网
+//   双击（<=350ms）-> 切换 亮度 / 色温 调节模式
+//   长按 5s        -> 清除配对并重启
 // ============================================================================
 class Rotary {
 public:
@@ -22,9 +22,8 @@ public:
 
     int  takeSteps();               // 取走累计的机械格数（正=顺时针）
     bool takeClick();
+    bool takeDoubleClick();
     bool takeLongPress();
-
-    bool keyHeld() const;
 
 private:
     // ---- 正交解码 ----
@@ -32,13 +31,14 @@ private:
     int32_t accum_    = 0;          // 累计边沿
 
     // ---- 按键 ----
-    bool     pressed_             = false;
-    bool     raw_prev_            = true;   // HIGH = 松开
-    uint32_t raw_change_ms_       = 0;
-    uint32_t press_ms_            = 0;
-    uint32_t release_ms_          = 0;      // 松开时刻（提供 100ms 锁存缓冲，防止松手误调亮度）
-    bool     rotated_since_press_ = false;  // 按下期间旋转过 -> 不判单击/长按
-    bool     long_fired_          = false;
-    bool     click_pending_       = false;
-    bool     long_pending_        = false;
+    bool     pressed_              = false;
+    bool     raw_prev_             = true;   // HIGH = 松开
+    uint32_t raw_change_ms_        = 0;
+    uint32_t press_ms_             = 0;
+    uint32_t first_click_ms_       = 0;
+    bool     waiting_second_click_ = false;
+    bool     long_fired_           = false;
+    bool     click_pending_        = false;
+    bool     double_click_pending_ = false;
+    bool     long_pending_         = false;
 };
