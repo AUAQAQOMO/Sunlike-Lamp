@@ -34,6 +34,10 @@ public:
     float cct() const { return cct_; }
     uint32_t dutyWarm() const { return pwm_.currentDuty(0); }
     uint32_t dutyCool() const { return pwm_.currentDuty(1); }
+    bool     isLowFreqWarm() const { return pwm_.isLowFreq(0); }
+    bool     isLowFreqCool() const { return pwm_.isLowFreq(1); }
+    double   freqWarmHz() const { return pwm_.currentFreqHz(0); }
+    double   freqCoolHz() const { return pwm_.currentFreqHz(1); }
 
     // ---- 旋钮输入（steps 可正可负）----
     void nudgeBrightness(int steps);
@@ -52,10 +56,10 @@ public:
 private:
     void     calcTarget(uint32_t &warm, uint32_t &cool) const;
     uint32_t totalDutyOf(float b) const;
-    uint32_t fadeMsForDistance(uint32_t warm, uint32_t cool) const;
+    uint32_t fadeMsForDistance(uint32_t warm, uint32_t cool, bool nudge) const;
     void     beginTween(uint32_t warm, uint32_t cool, uint32_t ms);
     void     stepTween();
-    void     writeEffective(uint32_t eff_w, uint32_t eff_c);
+    void     writeHardware(uint32_t hw_w, uint32_t hw_c);
 
     PwmHal pwm_;
 
@@ -63,10 +67,12 @@ private:
     float cct_    = 0.40f;      // 上电默认偏暖（约 4080K）
     bool  on_     = false;
 
-    // 有效占空比（0 = 关断，1..kEffMax = 点亮；写入硬件时由 writeEffective 叠加单路死区偏移）
-    uint32_t target_w_ = 0;     // 期望目标
+    // 硬件 PWM 占空比空间（0..PWM_DUTY_MAX）：
+    // 稳态目标由 calcTarget() 叠加单路死区偏移生成，渐变插值在硬件空间 0..4095 连续滑过死区，
+    // 既保证 1/1000 起亮无空档，又彻底消除开关灯 0<->59/36 及色温两端的硬跳变。
+    uint32_t target_w_ = 0;     // 期望目标（硬件占空比）
     uint32_t target_c_ = 0;
-    uint32_t out_w_    = 0;     // 当前实际输出
+    uint32_t out_w_    = 0;     // 当前实际输出（硬件占空比）
     uint32_t out_c_    = 0;
 
     // ---- 渐变插值状态 ----
@@ -76,14 +82,19 @@ private:
     uint32_t tw_to_c_   = 0;
     uint32_t tw_start_  = 0;
     uint32_t tw_dur_    = 1;
+    float    tw_gamma_w_ = 1.0f;  // 开关灯单段平滑幂指数（匹配暖/冷两路同步跨过起灭门限）
+    float    tw_gamma_c_ = 1.0f;
+    bool     tw_is_off_  = false; // true = 淡出用 (1-k)^gamma，false = 淡入用 k^gamma 或线性
     bool     tw_active_ = false;
     uint32_t last_tick_ = 0;
 
-    uint32_t next_fade_ms_   = 0; // 0 = 按占空比距离自适应；非 0 = 本次指定时长
+    uint32_t next_fade_ms_   = 0;     // 0 = 按占空比距离自适应；非 0 = 本次指定时长
+    bool     nudge_fade_     = false; // true = 旋钮实时调节（使用紧凑上限 100ms 保证跟手）
     bool     state_dirty_    = false;
 
-    // ---- 亮度旋钮连拧加速状态 ----
+    // ---- 亮度旋钮角速度滤波状态 ----
+    bool     has_nudge_      = false;
     uint32_t last_nudge_ms_  = 0;
-    uint8_t  nudge_streak_   = 0;
+    uint32_t vel_dt_ms_      = 160;
     int8_t   last_nudge_dir_ = 0;
 };

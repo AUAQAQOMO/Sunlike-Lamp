@@ -2,31 +2,53 @@
 #include <stdint.h>
 
 // ============================================================================
-// PwmHal —— 双通道 LEDC 底层封装
+// PwmHal —— 双通道三定时器 LEDC 底层封装（共享 HF + 暖/冷独立 PFM）
 //
-//   * 强制使用 XTAL 40MHz 时钟源（最稳定，不受 APB/DFS 影响）
-//   * 两路共用同一个 LEDC 定时器 => 严格同频同分辨率
-//   * 只负责“把某个占空比写到硬件”，渐变由上层 LightEngine 的主循环插值完成
-//
-// 为什么不用 LEDC 的硬件 fade（ledc_set_fade_with_time）：
-//   该接口用整数 scale 控制“每个 PWM 周期改变几级占空比”，最小为 1。
-//   20kHz / 10bit 下 1 级 = 50us，满量程 1023 级最快也要 51ms，
-//   因此秒级的开关灯渐变在硬件 fade 上物理上无法实现（会被压缩到 ~51ms）。
-//   渐变改由主循环每 16ms 写一次占空比，时长完全可控。
+//   * 使用 APB 80MHz 时钟源，配置三个独立硬件定时器：
+//       - TIMER_0（高频共享）：19.5kHz / 12bit，用于日常读写亮度（零频闪、无啸叫）
+//       - TIMER_1（暖白 PFM）：14bit 独立变频，用于暖白微光段锁定安全脉宽调频
+//       - TIMER_2（冷白 PFM）：14bit 独立变频，用于冷白微光段锁定安全脉宽调频
+//   * 两路通道各自可无爆闪地原子切换 HF <-> 专属 PFM 定时器
 // ============================================================================
 class PwmHal {
 public:
-    // 初始化两个通道，返回 false 表示频率/分辨率组合不被硬件接受
-    bool begin(uint8_t gpio_warm, uint8_t gpio_cool, uint32_t freq_hz, uint8_t res_bits);
+    // 初始化两个通道（若 lf_freq_hz > 0 且 lf_res_bits > 0，同时配置暖/冷各自独立的 PFM 定时器）
+    bool begin(uint8_t gpio_warm, uint8_t gpio_cool,
+               uint32_t freq_hz, uint8_t res_bits,
+               double lf_freq_hz = 0.0, uint8_t lf_res_bits = 0);
 
-    // 写入占空比（超出范围自动钳位）
-    void write(uint8_t idx, uint32_t duty);
+    // 动态精确重配两个低频/PFM 定时器（测试模式免重刷切换频率用）
+    bool setLowFreq(double lf_freq_hz, uint8_t lf_res_bits);
 
-    // 读取硬件当前占空比
+    // 直接按底层硬件 Q10.8 分频寄存器值配置两个低频定时器（f = 80MHz*256 / (div_q8 * 2^bits)）
+    bool setLowFreqDiv(uint32_t div_q8, uint8_t lf_res_bits);
+
+    // 写入固定频率占空比与频段（low_freq=true 绑定该通道专属低频定时器，不改其当前频率）
+    void write(uint8_t idx, uint32_t duty, bool low_freq = false);
+
+    // 写入单通道独立 PFM 输出（自动设定该通道专属定时器的精确 Q10.8 频率 + 14bit 占空比，
+    // 严格按“不产生正向脉宽过冲”的顺序更新寄存器）
+    void writePfm(uint8_t idx, uint32_t duty, double freq_hz);
+
+    // 读取硬件当前占空比、所处频段与精确实际频率
     uint32_t currentDuty(uint8_t idx) const;
+    bool     isLowFreq(uint8_t idx) const;
+    double   currentFreqHz(uint8_t idx) const;
+    double   actualLowFreqHz(uint8_t idx = 0) const { return (idx <= 1) ? lf_actual_hz_[idx] : 0.0; }
+    uint32_t lowFreqDivQ8(uint8_t idx = 0) const { return (idx <= 1) ? lf_div_q8_[idx] : 0; }
 
 private:
-    bool     ready_      = false;
-    uint8_t  gpio_[2]    = {0, 0};
-    uint32_t duty_limit_ = 4095;
+    bool setChannelPfmDiv(uint8_t idx, uint32_t div_q8, uint8_t lf_res_bits);
+
+    bool     ready_           = false;
+    bool     lf_ready_        = false;
+    uint8_t  gpio_[2]         = {0, 0};
+    uint32_t hf_freq_hz_      = 19500;
+    uint32_t hf_duty_limit_   = 4095;
+    uint32_t lf_duty_limit_   = 16383;
+    uint8_t  lf_res_bits_     = 14;
+    uint32_t lf_div_q8_[2]    = {0, 0};
+    double   lf_actual_hz_[2] = {0.0, 0.0};
+    uint32_t last_duty_[2]    = {0, 0};
+    bool     low_freq_[2]     = {false, false};
 };

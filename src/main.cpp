@@ -21,7 +21,9 @@ static StateStore g_store;
 
 static bool     s_persist_pending = false;   // 待写入 NVS
 static uint32_t s_last_change_ms  = 0;
+#if !PWM_TEST_MODE
 static bool     s_report_pending  = false;   // 待回传云端（被节流时为 true）
+#endif
 static bool     s_cct_mode        = false;   // false=旋钮调亮度（默认），true=旋钮调色温（双击切换）
 static uint32_t s_cct_mode_act_ms = 0;       // 色温模式下最近一次操作时刻（超时自动回亮度模式）
 
@@ -41,14 +43,28 @@ static void debugLogTick() {
         s_last_dbg_ms = now;
         const float b = g_light.brightness();
         const float t = g_light.cct();
-        Serial.printf("[DBG] %s [%s] | 亮度 %d/1000 | 色温 %dK (%d/1000) | PWM W=%u C=%u\n",
+        char w_tag[20];
+        char c_tag[20];
+        if (g_light.isLowFreqWarm()) {
+            snprintf(w_tag, sizeof(w_tag), "PFM %uHz", (unsigned)(g_light.freqWarmHz() + 0.5));
+        } else {
+            snprintf(w_tag, sizeof(w_tag), "HF");
+        }
+        if (g_light.isLowFreqCool()) {
+            snprintf(c_tag, sizeof(c_tag), "PFM %uHz", (unsigned)(g_light.freqCoolHz() + 0.5));
+        } else {
+            snprintf(c_tag, sizeof(c_tag), "HF");
+        }
+        Serial.printf("[DBG] %s [%s] | 亮度 %d/1000 | 色温 %dK (%d/1000) | PWM W=%u(%s) C=%u(%s)\n",
                       g_light.power() ? "ON " : "OFF",
                       s_cct_mode ? "CCT" : "BRI",
                       (int)(b * 1000.0f + 0.5f),
                       (int)(CCT_WARM_K + t * (CCT_COOL_K - CCT_WARM_K) + 0.5f),
                       (int)(t * 1000.0f + 0.5f),
                       (unsigned)g_light.dutyWarm(),
-                      (unsigned)g_light.dutyCool());
+                      w_tag,
+                      (unsigned)g_light.dutyCool(),
+                      c_tag);
     }
 #endif
 }
@@ -114,7 +130,7 @@ bool lamp_poll_portal_controls(bool &exit_requested) {
             acted = true;
         } else if (!s_cct_mode && steps > 0 && g_light.brightness() <= 0.0005f) {
             g_light.nudgeBrightness(steps);
-            g_light.setPower(true);
+            g_light.setPowerAdaptive(true);
             acted = true;
         }
     }
@@ -150,6 +166,273 @@ bool lamp_poll_portal_controls(bool &exit_requested) {
     return acted;
 }
 
+#if PWM_TEST_MODE
+// ============================================================================
+// 单路裸 PWM 逐级测试模式（PWM_TEST_MODE = 1）
+//   跳过一切调光曲线、死区偏移、渐变与联网，直接以最小硬件分辨率逐级调试单路 PWM。
+// ============================================================================
+static PwmHal   s_test_pwm;
+static uint8_t  s_test_ch       = 0;                 // 0 = WARM(3000K), 1 = COOL(5700K)
+static bool     s_test_both     = false;             // false = 单路（另一路强制为 0），true = 双路同时亮
+static bool     s_test_on       = true;              // 单击暂停/恢复输出（方便反复测 0->N 起亮）
+static bool     s_test_lf       = true;              // true = LF(低频 14bit)，false = HF(19.5kHz 12bit)
+static double   s_test_lf_hz    = (double)PWM_MOON_FREQ_HZ; // 当前 LF 目标频率（支持小数，底层写 Q10.8 分频）
+static uint32_t s_test_duty[2]  = {0, 0};            // 两路各自独立记忆当前原始硬件 duty
+static int32_t  s_test_step     = 1;                 // 旋钮每格步进（默认 1，可用串口 s <N> 改）
+static char     s_cmd_buf[48];
+static size_t   s_cmd_len       = 0;
+
+static uint32_t testDutyLimit() {
+    return s_test_lf ? (uint32_t)PWM_MOON_DUTY_MAX : (uint32_t)PWM_DUTY_MAX;
+}
+
+static void testPrintHelp() {
+    Serial.println(F("---------------- 裸 PWM 测试模式 ----------------"));
+    Serial.println(F(" 旋钮：旋转 = 原始 duty +/-step（默认 1）"));
+    Serial.println(F("       单击 = 开/关输出（反复测起亮）"));
+    Serial.println(F("       双击 = 切换 暖白(WARM) / 冷白(COOL) 单路"));
+    Serial.println(F("       长按 5s = 切换 LF(低频14bit) / HF(19.5kHz 12bit)"));
+    Serial.println(F(" 串口指令（115200 回车发送，免重刷）："));
+    Serial.println(F("   w / c       切换纯暖 / 纯冷单路"));
+    Serial.println(F("   both        切换单路 / 双路同时输出"));
+    Serial.println(F("   lf / hf     切换低频 / 高频定时器"));
+    Serial.println(F("   f <Hz>      精确设 LF 小数频率（如 f 786.66 / f 787.15 / f 2000）"));
+    Serial.println(F("   d <div_q8>  直接设/微调底层 Q10.8 分频寄存器（如 d 1589 / d+1 / d-1）"));
+    Serial.println(F("   <数字>      直接设当前通道 duty（如 34 / 44 / 0）"));
+    Serial.println(F("   +N / -N     增减当前通道 duty（如 +10 / -5）"));
+    Serial.println(F("   s <步进>    改旋钮每格步进（如 s 1 / s 5 / s 10）"));
+    Serial.println(F("   ?           打印本帮助与当前状态"));
+    Serial.println(F("-------------------------------------------------"));
+}
+
+static void testApplyAndPrint() {
+    const uint32_t lim = testDutyLimit();
+    if (s_test_duty[0] > lim) s_test_duty[0] = lim;
+    if (s_test_duty[1] > lim) s_test_duty[1] = lim;
+
+    const uint32_t out_w = (s_test_on && (s_test_both || s_test_ch == 0)) ? s_test_duty[0] : 0;
+    const uint32_t out_c = (s_test_on && (s_test_both || s_test_ch == 1)) ? s_test_duty[1] : 0;
+
+    s_test_pwm.write(0, out_w, s_test_lf);
+    s_test_pwm.write(1, out_c, s_test_lf);
+
+    const double   freq  = s_test_lf ? s_test_pwm.actualLowFreqHz() : (double)PWM_FREQ_HZ;
+    const uint8_t  bits  = s_test_lf ? (uint8_t)PWM_MOON_RES_BITS : (uint8_t)PWM_RES_BITS;
+    const uint32_t cur_d = s_test_duty[s_test_ch];
+    const uint32_t freq_milli = (uint32_t)llround(freq * 1000.0);
+    const uint32_t ton_x100   = (freq > 0.0 && lim > 0)
+        ? (uint32_t)llround(((double)cur_d * 100000000.0) / (freq * (double)lim))
+        : 0;
+    const uint32_t pct_x1000  = (uint32_t)(((uint64_t)cur_d * 100000ULL + lim / 2ULL) / lim);
+
+    if (s_test_lf) {
+        Serial.printf("[TEST] %s | CH=%s(%s) | LF %u.%03uHz(div=%u)/%ubit | W=%u C=%u | t_on=%u.%02uus | %u.%03u%% | step=%d\n",
+                      s_test_on ? "ON " : "OFF",
+                      (s_test_ch == 0) ? "WARM" : "COOL",
+                      s_test_both ? "双路" : "单路",
+                      (unsigned)(freq_milli / 1000u),
+                      (unsigned)(freq_milli % 1000u),
+                      (unsigned)s_test_pwm.lowFreqDivQ8(),
+                      (unsigned)bits,
+                      (unsigned)out_w,
+                      (unsigned)out_c,
+                      (unsigned)(ton_x100 / 100u),
+                      (unsigned)(ton_x100 % 100u),
+                      (unsigned)(pct_x1000 / 1000u),
+                      (unsigned)(pct_x1000 % 1000u),
+                      (int)s_test_step);
+    } else {
+        Serial.printf("[TEST] %s | CH=%s(%s) | HF %uHz/%ubit | W=%u C=%u | t_on=%u.%02uus | %u.%03u%% | step=%d\n",
+                      s_test_on ? "ON " : "OFF",
+                      (s_test_ch == 0) ? "WARM" : "COOL",
+                      s_test_both ? "双路" : "单路",
+                      (unsigned)PWM_FREQ_HZ,
+                      (unsigned)bits,
+                      (unsigned)out_w,
+                      (unsigned)out_c,
+                      (unsigned)(ton_x100 / 100u),
+                      (unsigned)(ton_x100 % 100u),
+                      (unsigned)(pct_x1000 / 1000u),
+                      (unsigned)(pct_x1000 % 1000u),
+                      (int)s_test_step);
+    }
+}
+
+static void testHandleLine(char *line) {
+    while (*line == ' ' || *line == '\t') ++line;
+    size_t n = strlen(line);
+    while (n > 0 && (line[n - 1] == ' ' || line[n - 1] == '\t' || line[n - 1] == '\r' || line[n - 1] == '\n')) {
+        line[--n] = '\0';
+    }
+    if (n == 0) return;
+
+    if (strcmp(line, "?") == 0 || strcmp(line, "h") == 0 || strcmp(line, "help") == 0) {
+        testPrintHelp();
+        testApplyAndPrint();
+        return;
+    }
+    if (strcmp(line, "w") == 0 || strcmp(line, "W") == 0) {
+        s_test_ch   = 0;
+        s_test_both = false;
+        testApplyAndPrint();
+        return;
+    }
+    if (strcmp(line, "c") == 0 || strcmp(line, "C") == 0) {
+        s_test_ch   = 1;
+        s_test_both = false;
+        testApplyAndPrint();
+        return;
+    }
+    if (strcmp(line, "both") == 0) {
+        s_test_both = !s_test_both;
+        testApplyAndPrint();
+        return;
+    }
+    if (strcmp(line, "lf") == 0 || strcmp(line, "LF") == 0) {
+        s_test_lf = true;
+        testApplyAndPrint();
+        return;
+    }
+    if (strcmp(line, "hf") == 0 || strcmp(line, "HF") == 0) {
+        s_test_lf = false;
+        testApplyAndPrint();
+        return;
+    }
+    if (line[0] == 'f' || line[0] == 'F') {
+        const double hz = strtod(line + 1, nullptr);
+        if (hz >= 5.0 && hz <= 4882.0 && s_test_pwm.setLowFreq(hz, PWM_MOON_RES_BITS)) {
+            s_test_lf_hz = s_test_pwm.actualLowFreqHz();
+            s_test_lf    = true;
+            testApplyAndPrint();
+        } else {
+            Serial.println(F("[TEST] 频率非法（14bit 下有效范围 5.0 ~ 4882.0 Hz）"));
+        }
+        return;
+    }
+    if (line[0] == 'd' || line[0] == 'D') {
+        const char *p = line + 1;
+        while (*p == ' ' || *p == '\t') ++p;
+        long target_div = 0;
+        if (*p == '+' || *p == '-') {
+            target_div = (long)s_test_pwm.lowFreqDivQ8() + strtol(p, nullptr, 10);
+        } else {
+            target_div = strtol(p, nullptr, 10);
+        }
+        if (target_div >= 256 && target_div < (1024L << 8) &&
+            s_test_pwm.setLowFreqDiv((uint32_t)target_div, PWM_MOON_RES_BITS)) {
+            s_test_lf_hz = s_test_pwm.actualLowFreqHz();
+            s_test_lf    = true;
+            testApplyAndPrint();
+        } else {
+            Serial.println(F("[TEST] div_q8 非法（有效范围 256 ~ 262143）"));
+        }
+        return;
+    }
+    if (line[0] == 's' || line[0] == 'S') {
+        const long st = strtol(line + 1, nullptr, 10);
+        if (st >= 1 && st <= 500) {
+            s_test_step = (int32_t)st;
+            testApplyAndPrint();
+        } else {
+            Serial.println(F("[TEST] 步进范围应为 1~500"));
+        }
+        return;
+    }
+    if (line[0] == '+' || line[0] == '-') {
+        const long delta = strtol(line, nullptr, 10);
+        int32_t v = (int32_t)s_test_duty[s_test_ch] + (int32_t)delta;
+        const int32_t lim = (int32_t)testDutyLimit();
+        if (v < 0) v = 0;
+        if (v > lim) v = lim;
+        s_test_duty[s_test_ch] = (uint32_t)v;
+        s_test_on = true;
+        testApplyAndPrint();
+        return;
+    }
+    if (line[0] >= '0' && line[0] <= '9') {
+        long v = strtol(line, nullptr, 10);
+        const long lim = (long)testDutyLimit();
+        if (v < 0) v = 0;
+        if (v > lim) v = lim;
+        s_test_duty[s_test_ch] = (uint32_t)v;
+        s_test_on = true;
+        testApplyAndPrint();
+        return;
+    }
+
+    Serial.printf("[TEST] 未识别指令：%s（输入 ? 查看帮助）\n", line);
+}
+
+void setup() {
+    Serial.begin(115200);
+    delay(50);
+
+    Serial.println();
+    if (!s_test_pwm.begin(PIN_PWM_WARM, PIN_PWM_COOL,
+                          PWM_FREQ_HZ, PWM_RES_BITS,
+                          s_test_lf_hz, PWM_MOON_RES_BITS)) {
+        Serial.println(F("[FATAL] LEDC 初始化失败"));
+    }
+    g_rotary.begin();
+    testPrintHelp();
+    testApplyAndPrint();
+}
+
+void loop() {
+    g_rotary.poll();
+
+    // 旋转：严格按 +/-step 逐级改当前单通道原始硬件 duty
+    const int steps = g_rotary.takeSteps();
+    if (steps != 0) {
+        int32_t v = (int32_t)s_test_duty[s_test_ch] + (int32_t)steps * s_test_step;
+        const int32_t lim = (int32_t)testDutyLimit();
+        if (v < 0) v = 0;
+        if (v > lim) v = lim;
+        s_test_duty[s_test_ch] = (uint32_t)v;
+        s_test_on = true;
+        testApplyAndPrint();
+    }
+
+    // 单击：开 / 关输出（关时置 0，开时恢复当前 duty）
+    if (g_rotary.takeClick()) {
+        s_test_on = !s_test_on;
+        testApplyAndPrint();
+    }
+
+    // 双击：切换单通道 WARM <-> COOL（非当前路强制清 0）
+    if (g_rotary.takeDoubleClick()) {
+        s_test_ch   = (s_test_ch == 0) ? 1 : 0;
+        s_test_both = false;
+        testApplyAndPrint();
+    }
+
+    // 长按 5s：切换 LF <-> HF（不触发配网/恢复出厂）
+    if (g_rotary.takeLongPress()) {
+        g_rotary.suppressResetUntilRelease();
+        s_test_lf = !s_test_lf;
+        testApplyAndPrint();
+    }
+    (void)g_rotary.takeFactoryReset();
+
+    // 串口非阻塞读行
+    while (Serial.available() > 0) {
+        const char ch = (char)Serial.read();
+        if (ch == '\r' || ch == '\n') {
+            if (s_cmd_len > 0) {
+                s_cmd_buf[s_cmd_len] = '\0';
+                testHandleLine(s_cmd_buf);
+                s_cmd_len = 0;
+            }
+        } else if (s_cmd_len + 1 < sizeof(s_cmd_buf)) {
+            s_cmd_buf[s_cmd_len++] = ch;
+        }
+    }
+
+    delay(1);
+}
+
+#else
+
 void setup() {
     Serial.begin(115200);
     delay(50);                             // C3 走 UART0（板上 TX/RX 排针），无需等待 USB 枚举
@@ -158,7 +441,13 @@ void setup() {
     Serial.println(F("=============================================="));
     Serial.printf(" Sunlike 台灯固件  ESP32-C3  v%s\n", FW_VERSION);
     Serial.printf(" 构建 %s %s\n", __DATE__, __TIME__);
+#if ENABLE_MOONLIGHT_LF
+    Serial.printf(" PWM: 日常 %uHz/%ubit | 微光 独立PFM(>=%uHz/%ubit 锁安全脉宽)\n",
+                  (unsigned)PWM_FREQ_HZ, (unsigned)PWM_RES_BITS,
+                  (unsigned)(PWM_PFM_FREQ_MIN_HZ + 0.5), (unsigned)PWM_MOON_RES_BITS);
+#else
     Serial.println(F(" PWM: APB 80MHz / 19.5kHz / 12bit (4096 级)"));
+#endif
     Serial.println(F("=============================================="));
 
     // 1) LEDC 初始化（内部会先把两个 EN 拉低，确保上电不闪）
@@ -226,7 +515,7 @@ void loop() {
             }
         } else if (!s_cct_mode && steps > 0 && g_light.brightness() <= 0.0005f) {
             g_light.nudgeBrightness(steps);
-            g_light.setPower(true);
+            g_light.setPowerAdaptive(true);
         }
     }
 
@@ -288,3 +577,5 @@ void loop() {
 
     delay(1);
 }
+
+#endif  // PWM_TEST_MODE

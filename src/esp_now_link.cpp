@@ -311,9 +311,9 @@ void espnow_link_poll() {
                 if (g_light.power()) {
                     g_light.nudgeBrightness(p.delta);
                 } else if (p.delta > 0 && g_light.brightness() <= 0.0005f) {
-                    // 特例：亮度旋至 0 熄灭时，增大亮度可直接点亮
+                    // 特例：亮度旋至 0 熄灭时，增大亮度可直接点亮（跟手快启，不拖 250ms 慢爬死区）
                     g_light.nudgeBrightness(p.delta);
-                    g_light.setPower(true);
+                    g_light.setPowerAdaptive(true);
                 }
                 break;
 
