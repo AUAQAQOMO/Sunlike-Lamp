@@ -49,11 +49,21 @@ bool PwmHal::begin(uint8_t gpio_warm, uint8_t gpio_cool,
 
     ready_ = true;
 
-    if (lf_freq_hz > 0.0 && lf_res_bits > 0) {
-        if (!setLowFreq(lf_freq_hz, lf_res_bits)) {
+    if (lf_freq_hz > 0.0 && lf_res_bits > 0 && lf_res_bits <= 14) {
+        const double raw = (kApbClkHz * 256.0) / (lf_freq_hz * (double)(1u << lf_res_bits));
+        if (raw < (double)kDivQ8Min || raw > (double)kDivQ8Max) {
             ready_ = false;
             return false;
         }
+        const uint32_t init_div = (uint32_t)lround(raw);
+        if (!setChannelPfmDiv(0, init_div, lf_res_bits) ||
+            !setChannelPfmDiv(1, init_div, lf_res_bits)) {
+            ready_ = false;
+            return false;
+        }
+        lf_duty_limit_ = (1u << lf_res_bits) - 1u;
+        lf_res_bits_   = lf_res_bits;
+        lf_ready_      = true;
     }
 
     for (int i = 0; i < 2; ++i) {
@@ -106,28 +116,6 @@ bool PwmHal::setChannelPfmDiv(uint8_t idx, uint32_t div_q8, uint8_t lf_res_bits)
     lf_div_q8_[idx]    = div_q8;
     lf_actual_hz_[idx] = actual_hz;
     return true;
-}
-
-bool PwmHal::setLowFreqDiv(uint32_t div_q8, uint8_t lf_res_bits) {
-    if (!setChannelPfmDiv(0, div_q8, lf_res_bits) ||
-        !setChannelPfmDiv(1, div_q8, lf_res_bits)) {
-        return false;
-    }
-    lf_duty_limit_ = (1u << lf_res_bits) - 1u;
-    lf_res_bits_   = lf_res_bits;
-    lf_ready_      = true;
-    return true;
-}
-
-bool PwmHal::setLowFreq(double lf_freq_hz, uint8_t lf_res_bits) {
-    if (!ready_ || lf_freq_hz <= 0.0 || lf_res_bits == 0 || lf_res_bits > 14) {
-        return false;
-    }
-    const double raw = (kApbClkHz * 256.0) / (lf_freq_hz * (double)(1u << lf_res_bits));
-    if (raw < (double)kDivQ8Min || raw > (double)kDivQ8Max) {
-        return false;
-    }
-    return setLowFreqDiv((uint32_t)lround(raw), lf_res_bits);
 }
 
 void PwmHal::write(uint8_t idx, uint32_t duty, bool low_freq) {

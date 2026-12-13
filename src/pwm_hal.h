@@ -17,12 +17,6 @@ public:
                uint32_t freq_hz, uint8_t res_bits,
                double lf_freq_hz = 0.0, uint8_t lf_res_bits = 0);
 
-    // 动态精确重配两个低频/PFM 定时器（测试模式免重刷切换频率用）
-    bool setLowFreq(double lf_freq_hz, uint8_t lf_res_bits);
-
-    // 直接按底层硬件 Q10.8 分频寄存器值配置两个低频定时器（f = 80MHz*256 / (div_q8 * 2^bits)）
-    bool setLowFreqDiv(uint32_t div_q8, uint8_t lf_res_bits);
-
     // 写入固定频率占空比与频段（low_freq=true 绑定该通道专属低频定时器，不改其当前频率）
     void write(uint8_t idx, uint32_t duty, bool low_freq = false);
 
@@ -34,8 +28,6 @@ public:
     uint32_t currentDuty(uint8_t idx) const;
     bool     isLowFreq(uint8_t idx) const;
     double   currentFreqHz(uint8_t idx) const;
-    double   actualLowFreqHz(uint8_t idx = 0) const { return (idx <= 1) ? lf_actual_hz_[idx] : 0.0; }
-    uint32_t lowFreqDivQ8(uint8_t idx = 0) const { return (idx <= 1) ? lf_div_q8_[idx] : 0; }
 
 private:
     bool setChannelPfmDiv(uint8_t idx, uint32_t div_q8, uint8_t lf_res_bits);
